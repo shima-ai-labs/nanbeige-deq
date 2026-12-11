@@ -27,10 +27,11 @@ def eval_parallel_depths(
     for ch in val_chunks[:max_chunks]:
         ch = ch.to(device)
         pos = torch.arange(ch.shape[1], device=device).unsqueeze(0)
+        z_T, _ = wrapper.teacher_forward(ch)
+        wrapper.toggle["student"] = True
         x = wrapper.base.embed_tokens(ch)
-        z_e = x
-        for _ in range(2):
-            z_e = wrapper.deq_step(z_e, x, pos, kv_star=None)
+        kv_star = wrapper.extract_kv_star(z_T, pos)
+        z_e = wrapper.deq_step(z_T, x, pos, kv_star=kv_star)
         kv_star = wrapper.extract_kv_star(z_e, pos)
 
         z = x

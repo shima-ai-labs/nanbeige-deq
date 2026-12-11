@@ -15,8 +15,8 @@ from .model import DEQWrapper
 class SpringLossConfig:
     w_kl: float = 1.0
     w_hid: float = 0.2
-    w_drift: float = 1.0
-    w_spring: float = 2.0
+    w_drift: float = 0.1
+    w_spring: float = 0.25
     spring_sigma: float = 0.20
     k_choices: tuple[int, ...] = (2, 3)
     kl_temp: float = 1.0
@@ -31,9 +31,10 @@ def compute_spring_losses(
     """
     One training microbatch:
       1. Frozen teacher 2-loop (44-KV) logits + hidden target z_T
-      2. Self-consistent student equilibrium KV* (detached)
+      2. Teacher-anchored student equilibrium KV* (seeded from z_T + 1 refinement step;
+         eliminates untrained kv_star=None bootstrapper drift and saves 2 forward passes!)
       3. Randomized unroll K in cfg.k_choices against exact equilibrium single-KV
-      4. Teacher KL + hidden anchor + zero-drift attractor + restoring-spring basin
+      4. Teacher KL + hidden anchor + gentle zero-drift attractor + restoring-spring basin
     """
     bsz, seqlen = input_ids.shape
     pos = torch.arange(seqlen, device=input_ids.device).unsqueeze(0).expand(bsz, -1)
@@ -45,11 +46,9 @@ def compute_spring_losses(
     wrapper.toggle["student"] = True
     with torch.no_grad():
         x_det = wrapper.base.embed_tokens(input_ids)
-        z_eq = x_det
-        for _ in range(2):
-            z_eq = wrapper.deq_step(z_eq, x_det, pos, kv_star=None, ckpt_mode="none")
-        kv_star = wrapper.extract_kv_star(z_eq, pos)
-        z_eq = wrapper.deq_step(z_eq, x_det, pos, kv_star=kv_star, ckpt_mode="none")
+        # Seed equilibrium KV from frozen teacher z_T, then refine 1 step with the student
+        kv_star = wrapper.extract_kv_star(z_T, pos)
+        z_eq = wrapper.deq_step(z_T, x_det, pos, kv_star=kv_star, ckpt_mode="none")
         kv_star = wrapper.extract_kv_star(z_eq, pos)
 
     x = wrapper.base.embed_tokens(input_ids)
@@ -108,13 +107,13 @@ def empirical_lipschitz(
     wrapper.toggle["student"] = True
     bsz, seqlen = input_ids.shape
     pos = torch.arange(seqlen, device=input_ids.device).unsqueeze(0).expand(bsz, -1)
+    z_T, _ = wrapper.teacher_forward(input_ids)
+    wrapper.toggle["student"] = True
     x = wrapper.base.embed_tokens(input_ids)
-    z = x
-    for _ in range(2):
-        z = wrapper.deq_step(z, x, pos, kv_star=None)
+    kv_star = wrapper.extract_kv_star(z_T, pos)
+    z = wrapper.deq_step(z_T, x, pos, kv_star=kv_star)
     kv_star = wrapper.extract_kv_star(z, pos)
-    for _ in range(2):
-        z = wrapper.deq_step(z, x, pos, kv_star=kv_star)
+    z = wrapper.deq_step(z, x, pos, kv_star=kv_star)
 
     z0 = wrapper.deq_step(z, x, pos, kv_star=kv_star)
     ratios = []

@@ -79,15 +79,15 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--total-tokens", type=int, default=20_000_000)
     ap.add_argument("--rank", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=8e-5)
-    ap.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--optimizer", choices=("adamw", "muon"), default="muon")
     ap.add_argument("--scheduler", choices=("onecycle", "cosine"), default="onecycle")
     ap.add_argument("--pct-start", type=float, default=0.05)
     ap.add_argument("--ckpt-mode", choices=("none", "loop", "layer"), default="loop")
     ap.add_argument("--w-kl", type=float, default=1.0)
     ap.add_argument("--w-hid", type=float, default=0.2)
-    ap.add_argument("--w-drift", type=float, default=0.25)
-    ap.add_argument("--w-spring", type=float, default=0.5)
+    ap.add_argument("--w-drift", type=float, default=0.1)
+    ap.add_argument("--w-spring", type=float, default=0.25)
     ap.add_argument("--spring-sigma", type=float, default=0.20)
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--eval-every", type=int, default=250)
@@ -231,13 +231,22 @@ def main() -> None:
 
         if step % args.eval_every == 0 or step == args.steps:
             pe = eval_parallel_depths(wrapper, val_chunks)
+            ar_quick = eval_ar_single_kv(wrapper, val_chunks, depths=(2, 3), seq_len=128, max_chunks=2)
             b_mean = torch.sigmoid(wrapper.beta_logit).mean().item()
-            summary = " | ".join(
-                f"K={k}: PPL={v['ppl']:.1f}" + (f" (d={v['rel_diff']:.3f})" if "rel_diff" in v else "")
-                for k, v in pe.items()
+            ar2, ar3 = ar_quick["ar_depths"][2], ar_quick["ar_depths"][3]
+            summary = (
+                f"AR22 K=2: PPL={ar2['ppl']:.1f} KL={ar2['kl']:.3f} top1={100*ar2['top1_agree']:.1f}% | "
+                f"K=3: PPL={ar3['ppl']:.1f} d={ar3['last_rel_diff']:.3f} | lip={ar_quick['lipschitz']:.3f}"
             )
             print(f"[EVAL step {step}] beta={b_mean:.3f} | {summary}", flush=True)
-            log_metric({"type": "eval", "step": step, "beta_mean": b_mean, "depths": {str(k): v for k, v in pe.items()}})
+            log_metric({
+                "type": "eval",
+                "step": step,
+                "beta_mean": b_mean,
+                "depths": {str(k): v for k, v in pe.items()},
+                "ar": {str(k): v for k, v in ar_quick["ar_depths"].items()},
+                "lipschitz": ar_quick["lipschitz"],
+            })
 
         if step % args.save_every == 0 or step == args.steps:
             latest = out_dir / "latest.pt"
