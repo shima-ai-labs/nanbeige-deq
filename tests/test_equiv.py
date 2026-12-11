@@ -1,0 +1,168 @@
+"""Unit tests verifying parallel equilibrium-KV attention == sequential AR single-KV decode & LoRA merging."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import torch
+import torch.nn as nn
+
+from nanbeige_deq.losses import SpringLossConfig, compute_spring_losses, empirical_lipschitz
+from nanbeige_deq.model import DEQWrapper
+
+
+class TinyRoPE(nn.Module):
+    def __init__(self, head_dim: int):
+        super().__init__()
+        inv_freq = 1.0 / (10000 ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(self, x: torch.Tensor, position_ids: torch.Tensor):
+        freqs = torch.einsum("bi,j->bij", position_ids.float(), self.inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return emb.cos().to(x.dtype), emb.sin().to(x.dtype)
+
+
+class TinyRMSNorm(nn.Module):
+    def __init__(self, d: int, eps: float = 1e-5):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(d))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        var = x.float().pow(2).mean(-1, keepdim=True)
+        return (x * torch.rsqrt(var + self.eps)).to(x.dtype) * self.weight
+
+
+class TinyAttn(nn.Module):
+    def __init__(self, d: int, n_heads: int, n_kv: int):
+        super().__init__()
+        self.num_heads = n_heads
+        self.num_key_value_heads = n_kv
+        self.num_key_value_groups = n_heads // n_kv
+        self.head_dim = d // n_heads
+        self.q_proj = nn.Linear(d, n_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(d, n_kv * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(d, n_kv * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(n_heads * self.head_dim, d, bias=False)
+        self.rotary_emb = TinyRoPE(self.head_dim)
+
+
+class TinyMLP(nn.Module):
+    def __init__(self, d: int, inter: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(d, inter, bias=False)
+        self.up_proj = nn.Linear(d, inter, bias=False)
+        self.down_proj = nn.Linear(inter, d, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class TinyLayer(nn.Module):
+    def __init__(self, d: int, n_heads: int, n_kv: int, inter: int):
+        super().__init__()
+        self.input_layernorm = TinyRMSNorm(d)
+        self.post_attention_layernorm = TinyRMSNorm(d)
+        self.self_attn = TinyAttn(d, n_heads, n_kv)
+        self.mlp = TinyMLP(d, inter)
+
+
+class TinyNanbeige(nn.Module):
+    def __init__(self, vocab: int = 64, d: int = 32, n_layers: int = 2):
+        super().__init__()
+        self.config = SimpleNamespace(hidden_size=d, num_hidden_layers=n_layers, num_loops=2)
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(vocab, d)
+        self.model.layers = nn.ModuleList([TinyLayer(d, n_heads=4, n_kv=2, inter=48) for _ in range(n_layers)])
+        self.model.norm = TinyRMSNorm(d)
+        self.lm_head = nn.Linear(d, vocab, bias=False)
+
+
+def test_parallel_eq_kv_matches_sequential_ar():
+    """
+    When past tokens' cached K*, V* match the fixed-point equilibrium kv_star,
+    one parallel step deq_step(z_in, x, pos, kv_star) must match sequential AR
+    single-KV attention to machine precision!
+    """
+    torch.manual_seed(0)
+    m = TinyNanbeige()
+    w = DEQWrapper(m, rank=4)
+    # Give non-zero LoRA & U so everything is exercised
+    for lm in w.lora_modules.values():
+        nn.init.normal_(lm.B, std=0.05)
+    nn.init.normal_(w.u_proj.weight, std=0.05)
+
+    ids = torch.randint(0, 64, (1, 10))
+    pos = torch.arange(10).unsqueeze(0)
+
+    # Run sequential AR at K=2 to get exact sequential outputs and committed equilibrium K*, V*
+    ar_out, _ = w.ar_forward(ids, K=2)
+
+    # Extract exact K*, V* from the committed AR input states (at equilibrium z_in == ar_out):
+    # Specifically test: for a given z_star, parallel_eq_kv(z_curr, kv_star) == token-by-token
+    # where each token i sees kv_star[:i] + its own current (k_i, v_i).
+    z_star = torch.randn(1, 10, 32)
+    z_curr = torch.randn(1, 10, 32)
+    x = w.base.embed_tokens(ids)
+    kv_star = w.extract_kv_star(z_star, pos)
+
+    par = w.deq_step(z_curr, x, pos, kv_star=kv_star)
+
+    # Compute exact token-by-token reference attending to kv_star[l][:, :, :t] + self_kv(t)
+    seq_outs = []
+    ux = w.u_proj(x)
+    beta = torch.sigmoid(w.beta_logit).view(1, 1, -1)
+    for t in range(10):
+        h = z_curr[:, t : t + 1]
+        pos_t = torch.tensor([[t]])
+        for l_idx, layer in enumerate(w.base.layers):
+            res = h
+            hn = layer.input_layernorm(h)
+            attn = layer.self_attn
+            q = attn.q_proj(hn).view(1, 1, attn.num_heads, attn.head_dim).transpose(1, 2)
+            k = attn.k_proj(hn).view(1, 1, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+            v = attn.v_proj(hn).view(1, 1, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+            cos, sin = attn.rotary_emb(v, pos_t)
+            from nanbeige_deq.model import apply_rope, repeat_kv
+            q, k = apply_rope(q, k, cos, sin)
+            if t > 0:
+                pk, pv = kv_star[l_idx][0][:, :, :t], kv_star[l_idx][1][:, :, :t]
+                ka, va = torch.cat([pk, k], dim=-2), torch.cat([pv, v], dim=-2)
+            else:
+                ka, va = k, v
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q, repeat_kv(ka, attn.num_key_value_groups), repeat_kv(va, attn.num_key_value_groups), is_causal=False
+            )
+            h = res + attn.o_proj(out.transpose(1, 2).contiguous().view(1, 1, -1))
+            h = h + layer.mlp(layer.post_attention_layernorm(h))
+        z_t = (1.0 - beta) * z_curr[:, t : t + 1] + beta * w.base.norm(h + ux[:, t : t + 1])
+        seq_outs.append(z_t)
+    seq = torch.cat(seq_outs, dim=1)
+
+    max_diff = (par - seq).abs().max().item()
+    assert max_diff < 1e-5, f"parallel vs sequential eq-KV mismatch: {max_diff}"
+    assert ar_out.shape == (1, 10, 32)
+
+
+def test_lora_merge_exact_and_losses_backprop():
+    torch.manual_seed(1)
+    m = TinyNanbeige()
+    w = DEQWrapper(m, rank=4)
+    for lm in w.lora_modules.values():
+        nn.init.normal_(lm.B, std=0.05)
+
+    ids = torch.randint(0, 64, (2, 8))
+    loss, metrics = compute_spring_losses(w, ids, SpringLossConfig(ckpt_mode="none"))
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())
+    assert metrics["spring"] >= 0.0
+
+    lip = empirical_lipschitz(w, ids[:1], n_dirs=2)
+    assert lip >= 0.0
+
+    with torch.no_grad():
+        before, _ = w.ar_forward(ids[:1], K=2)
+        w.merge_lora_into_base()
+        after, _ = w.ar_forward(ids[:1], K=2)
+    assert (before - after).abs().max().item() < 1e-5

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nanbeige-deq"
+version = "0.1.0"
+description = "Turning looped transformers (Nanbeige4.3-3B) into strictly contractive O(1)-KV Deep Equilibrium blocks via Restoring-Spring distillation."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.3",
+    "transformers==4.51.1",
+    "huggingface_hub>=0.25",
+    "accelerate>=0.33",
+    "datasets>=2.20",
+    "sentencepiece>=0.2",
+    "protobuf>=4.25",
+    "numpy>=1.26",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+cloud = ["modal>=0.64"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["nanbeige_deq*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

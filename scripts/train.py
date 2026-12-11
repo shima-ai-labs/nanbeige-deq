@@ -1,0 +1,203 @@
+"""Resumable Restoring-Spring DEQ trainer (tuned for 96 GB RTX 6000 / A100)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import time
+from pathlib import Path
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from nanbeige_deq.data import build_mixed_train_chunks, load_wikitext_eval
+from nanbeige_deq.eval import eval_ar_single_kv, eval_parallel_depths
+from nanbeige_deq.losses import SpringLossConfig, compute_spring_losses
+from nanbeige_deq.model import DEQWrapper
+
+
+def load_model_cuda(model_id: str):
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, trust_remote_code=True, dtype=torch.bfloat16
+        )
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, trust_remote_code=True, torch_dtype=torch.bfloat16
+        )
+    return model.to("cuda")
+
+
+def maybe_pull_latest_hf(out_dir: Path, hf_repo: str | None) -> Path | None:
+    if not hf_repo:
+        return None
+    token = os.environ.get("HF_TOKEN")
+    if not token:
+        return None
+    try:
+        from huggingface_hub import HfApi, hf_hub_download
+
+        api = HfApi(token=token)
+        files = [f for f in api.list_repo_files(hf_repo) if f.startswith("checkpoints/step_") and f.endswith(".pt")]
+        if not files:
+            return None
+        latest_remote = sorted(files)[-1]
+        print(f"[hf] pulling latest checkpoint {latest_remote} from {hf_repo}...", flush=True)
+        dl = hf_hub_download(repo_id=hf_repo, filename=latest_remote, token=token, local_dir=str(out_dir / "_hf_dl"))
+        return Path(dl)
+    except Exception as e:
+        print(f"[hf] no remote checkpoint pulled ({e})", flush=True)
+        return None
+
+
+def maybe_push_hf(local_path: Path, hf_repo: str | None, path_in_repo: str) -> None:
+    if not hf_repo:
+        return
+    token = os.environ.get("HF_TOKEN")
+    if not token:
+        print("[hf] HF_TOKEN not set; skipping checkpoint upload", flush=True)
+        return
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=token)
+        api.create_repo(hf_repo, private=True, exist_ok=True)
+        api.upload_file(path_or_fileobj=str(local_path), path_in_repo=path_in_repo, repo_id=hf_repo)
+        print(f"[hf] backed up {path_in_repo} -> {hf_repo}", flush=True)
+    except Exception as e:
+        print(f"[hf] backup failed (non-fatal): {e}", flush=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="alfiwillianz/Nanbeige4.3-3B-Abliterated")
+    ap.add_argument("--steps", type=int, default=4000)
+    ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=1)
+    ap.add_argument("--total-tokens", type=int, default=20_000_000)
+    ap.add_argument("--rank", type=int, default=64)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--ckpt-mode", choices=("none", "loop", "layer"), default="loop")
+    ap.add_argument("--w-kl", type=float, default=1.0)
+    ap.add_argument("--w-hid", type=float, default=0.2)
+    ap.add_argument("--w-drift", type=float, default=1.0)
+    ap.add_argument("--w-spring", type=float, default=2.0)
+    ap.add_argument("--spring-sigma", type=float, default=0.20)
+    ap.add_argument("--log-every", type=int, default=25)
+    ap.add_argument("--eval-every", type=int, default=250)
+    ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--out-dir", default="checkpoints")
+    ap.add_argument("--resume", default=None)
+    ap.add_argument("--hf-repo", default=None, help="Optional private HF repo for periodic checkpoint backup")
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    print(f"[init] loading {args.model}...", flush=True)
+    tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    model = load_model_cuda(args.model)
+    wrapper = DEQWrapper(model, rank=args.rank)
+    trainable = wrapper.trainable_parameters()
+    print(f"[init] trainable params: {sum(p.numel() for p in trainable)/1e6:.2f}M (r={args.rank})", flush=True)
+
+    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=args.lr * 0.05)
+
+    start_step = 0
+    resume_path = Path(args.resume) if args.resume else (out_dir / "latest.pt")
+    if not resume_path.exists():
+        pulled = maybe_pull_latest_hf(out_dir, args.hf_repo)
+        if pulled is not None:
+            resume_path = pulled
+    if resume_path.exists():
+        ckpt = torch.load(resume_path, map_location="cpu")
+        wrapper.load_state_dict_deq(ckpt["deq"])
+        if "opt" in ckpt:
+            opt.load_state_dict(ckpt["opt"])
+        if "sched" in ckpt:
+            sched.load_state_dict(ckpt["sched"])
+        start_step = int(ckpt.get("step", 0))
+        print(f"[resume] restored from {resume_path} at step {start_step}", flush=True)
+
+    train_chunks = build_mixed_train_chunks(tok, seq_len=args.seq_len, total_tokens=args.total_tokens, seed=args.seed)
+    val_chunks = load_wikitext_eval(tok, seq_len=256, n_chunks=12)
+
+    loss_cfg = SpringLossConfig(
+        w_kl=args.w_kl,
+        w_hid=args.w_hid,
+        w_drift=args.w_drift,
+        w_spring=args.w_spring,
+        spring_sigma=args.spring_sigma,
+        ckpt_mode=args.ckpt_mode,
+    )
+
+    if start_step == 0:
+        p0 = eval_parallel_depths(wrapper, val_chunks)
+        print(f"[STEP 0] beta={torch.sigmoid(wrapper.beta_logit).mean().item():.3f} | {p0}", flush=True)
+
+    toks_per_step = args.batch_size * args.grad_accum * args.seq_len
+    for step in range(start_step + 1, args.steps + 1):
+        opt.zero_grad()
+        acc = {"loss": 0.0, "kl": 0.0, "hid": 0.0, "drift": 0.0, "spring": 0.0}
+
+        for _ in range(args.grad_accum):
+            batch = torch.stack([random.choice(train_chunks) for _ in range(args.batch_size)], dim=0).to("cuda")
+            loss, m = compute_spring_losses(wrapper, batch, loss_cfg)
+            (loss / args.grad_accum).backward()
+            for k in acc:
+                acc[k] += m[k] / args.grad_accum
+
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        opt.step()
+        sched.step()
+
+        if step % args.log_every == 0 or step == start_step + 1:
+            elapsed = time.time() - t0
+            tok_s = ((step - start_step) * toks_per_step) / max(elapsed, 1e-3)
+            print(
+                f"step {step:4d}/{args.steps} ({elapsed:6.0f}s, {tok_s:6.0f} tok/s) | "
+                f"kl={acc['kl']:.4f} drift={acc['drift']:.4f} spring={acc['spring']:.4f} "
+                f"lr={sched.get_last_lr()[0]:.1e}",
+                flush=True,
+            )
+
+        if step % args.eval_every == 0 or step == args.steps:
+            pe = eval_parallel_depths(wrapper, val_chunks)
+            b_mean = torch.sigmoid(wrapper.beta_logit).mean().item()
+            summary = " | ".join(
+                f"K={k}: PPL={v['ppl']:.1f}" + (f" (d={v['rel_diff']:.3f})" if "rel_diff" in v else "")
+                for k, v in pe.items()
+            )
+            print(f"[EVAL step {step}] beta={b_mean:.3f} | {summary}", flush=True)
+
+        if step % args.save_every == 0 or step == args.steps:
+            latest = out_dir / "latest.pt"
+            payload = {
+                "step": step,
+                "model": args.model,
+                "args": vars(args),
+                "deq": wrapper.state_dict_deq(),
+                "opt": opt.state_dict(),
+                "sched": sched.state_dict(),
+            }
+            torch.save(payload, latest)
+            print(f"[ckpt] saved {latest} (step {step})", flush=True)
+            maybe_push_hf(latest, args.hf_repo, f"checkpoints/step_{step:05d}.pt")
+
+    print("\n=== FINAL TRUE AR 22-LAYER SINGLE-KV EVAL ===", flush=True)
+    report = eval_ar_single_kv(wrapper, val_chunks, depths=(1, 2, 3, 4, 6))
+    print(json.dumps(report, indent=2), flush=True)
+    (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    maybe_push_hf(out_dir / "eval_report.json", args.hf_repo, "eval_report.json")
+
+
+if __name__ == "__main__":
+    main()
