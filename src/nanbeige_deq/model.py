@@ -120,6 +120,17 @@ def parallel_eq_kv_attention(
     return torch.matmul(w_off, vs) + w_diag.unsqueeze(-1) * vr
 
 
+def fix_rope_buffers(model: nn.Module) -> None:
+    """Recompute non-persistent RoPE inv_freq buffers (fixes transformers 5.x meta-init garbage)."""
+    for m in model.modules():
+        if hasattr(m, "inv_freq") and hasattr(m, "dim") and hasattr(m, "base"):
+            dev = m.inv_freq.device
+            inv_freq = 1.0 / (
+                m.base ** (torch.arange(0, m.dim, 2, dtype=torch.int64, device=dev).float() / m.dim)
+            )
+            m.inv_freq.data.copy_(inv_freq.to(m.inv_freq.dtype))
+
+
 class DEQWrapper(nn.Module):
     """
     Wraps a NanbeigeForCausalLM (or compatible Llama-like decoder) into a contractive
@@ -142,6 +153,7 @@ class DEQWrapper(nn.Module):
         super().__init__()
         self.model = model
         self.base = model.model
+        fix_rope_buffers(self.model)
         self.target_names = tuple(target_names)
         self.toggle = {"student": True}
 
