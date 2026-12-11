@@ -79,12 +79,15 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--total-tokens", type=int, default=20_000_000)
     ap.add_argument("--rank", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--lr", type=float, default=8e-5)
+    ap.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    ap.add_argument("--scheduler", choices=("onecycle", "cosine"), default="onecycle")
+    ap.add_argument("--pct-start", type=float, default=0.05)
     ap.add_argument("--ckpt-mode", choices=("none", "loop", "layer"), default="loop")
     ap.add_argument("--w-kl", type=float, default=1.0)
     ap.add_argument("--w-hid", type=float, default=0.2)
-    ap.add_argument("--w-drift", type=float, default=1.0)
-    ap.add_argument("--w-spring", type=float, default=2.0)
+    ap.add_argument("--w-drift", type=float, default=0.25)
+    ap.add_argument("--w-spring", type=float, default=0.5)
     ap.add_argument("--spring-sigma", type=float, default=0.20)
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--eval-every", type=int, default=250)
@@ -109,8 +112,30 @@ def main() -> None:
     trainable = wrapper.trainable_parameters()
     print(f"[init] trainable params: {sum(p.numel() for p in trainable)/1e6:.2f}M (r={args.rank})", flush=True)
 
-    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=args.lr * 0.05)
+    if args.optimizer == "muon":
+        p2d = [p for p in trainable if p.ndim == 2]
+        p1d = [p for p in trainable if p.ndim != 2]
+        opts = [
+            torch.optim.Muon(p2d, lr=args.lr, weight_decay=0.01, momentum=0.95, nesterov=True, adjust_lr_fn="match_rms_adamw"),
+            torch.optim.AdamW(p1d, lr=min(args.lr, 1e-4), weight_decay=0.0),
+        ]
+    else:
+        opts = [torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)]
+
+    if args.scheduler == "onecycle":
+        scheds = [
+            torch.optim.lr_scheduler.OneCycleLR(
+                o, max_lr=o.defaults["lr"], total_steps=args.steps,
+                pct_start=args.pct_start, anneal_strategy="cos",
+                div_factor=10.0, final_div_factor=25.0,
+            )
+            for o in opts
+        ]
+    else:
+        scheds = [
+            torch.optim.lr_scheduler.CosineAnnealingLR(o, T_max=args.steps, eta_min=o.defaults["lr"] * 0.05)
+            for o in opts
+        ]
 
     start_step = 0
     resume_path = Path(args.resume) if args.resume else (out_dir / "latest.pt")
@@ -121,10 +146,16 @@ def main() -> None:
     if resume_path.exists():
         ckpt = torch.load(resume_path, map_location="cpu")
         wrapper.load_state_dict_deq(ckpt["deq"])
-        if "opt" in ckpt:
-            opt.load_state_dict(ckpt["opt"])
-        if "sched" in ckpt:
-            sched.load_state_dict(ckpt["sched"])
+        if "opts" in ckpt and len(ckpt["opts"]) == len(opts):
+            for o, sd in zip(opts, ckpt["opts"]):
+                o.load_state_dict(sd)
+        elif "opt" in ckpt and len(opts) == 1:
+            opts[0].load_state_dict(ckpt["opt"])
+        if "scheds" in ckpt and len(ckpt["scheds"]) == len(scheds):
+            for s, sd in zip(scheds, ckpt["scheds"]):
+                s.load_state_dict(sd)
+        elif "sched" in ckpt and len(scheds) == 1:
+            scheds[0].load_state_dict(ckpt["sched"])
         start_step = int(ckpt.get("step", 0))
         print(f"[resume] restored from {resume_path} at step {start_step}", flush=True)
 
@@ -154,7 +185,8 @@ def main() -> None:
 
     toks_per_step = args.batch_size * args.grad_accum * args.seq_len
     for step in range(start_step + 1, args.steps + 1):
-        opt.zero_grad()
+        for o in opts:
+            o.zero_grad()
         acc = {"loss": 0.0, "kl": 0.0, "hid": 0.0, "drift": 0.0, "spring": 0.0}
 
         for _ in range(args.grad_accum):
@@ -165,14 +197,15 @@ def main() -> None:
                 acc[k] += m[k] / args.grad_accum
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0))
-        opt.step()
-        sched.step()
+        for o, s in zip(opts, scheds):
+            o.step()
+            s.step()
 
         elapsed = time.time() - t0
         tok_s = ((step - start_step) * toks_per_step) / max(elapsed, 1e-3)
         vram_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
         b_mean = torch.sigmoid(wrapper.beta_logit).mean().item()
-        lr_now = sched.get_last_lr()[0]
+        lr_now = scheds[0].get_last_lr()[0]
 
         log_metric({
             "type": "step",
@@ -213,8 +246,8 @@ def main() -> None:
                 "model": args.model,
                 "args": vars(args),
                 "deq": wrapper.state_dict_deq(),
-                "opt": opt.state_dict(),
-                "sched": sched.state_dict(),
+                "opts": [o.state_dict() for o in opts],
+                "scheds": [s.state_dict() for s in scheds],
             }
             torch.save(payload, latest)
             print(f"[ckpt] saved {latest} (step {step})", flush=True)
