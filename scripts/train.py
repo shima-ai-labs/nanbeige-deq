@@ -92,6 +92,7 @@ def main() -> None:
     ap.add_argument("--out-dir", default="checkpoints")
     ap.add_argument("--resume", default=None)
     ap.add_argument("--hf-repo", default=None, help="Optional private HF repo for periodic checkpoint backup")
+    ap.add_argument("--skip-final-eval", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -220,11 +221,12 @@ def main() -> None:
             maybe_push_hf(latest, args.hf_repo, f"checkpoints/step_{step:05d}.pt")
             maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl")
 
-    print("\n=== FINAL TRUE AR 22-LAYER SINGLE-KV EVAL ===", flush=True)
-    report = eval_ar_single_kv(wrapper, val_chunks, depths=(1, 2, 3, 4, 6))
-    print(json.dumps(report, indent=2), flush=True)
-    (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    maybe_push_hf(out_dir / "eval_report.json", args.hf_repo, "eval_report.json")
+    if not args.skip_final_eval:
+        print("\n=== FINAL TRUE AR 22-LAYER SINGLE-KV EVAL ===", flush=True)
+        report = eval_ar_single_kv(wrapper, val_chunks, depths=(1, 2, 3, 4, 6))
+        print(json.dumps(report, indent=2), flush=True)
+        (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        maybe_push_hf(out_dir / "eval_report.json", args.hf_repo, "eval_report.json")
 
 
 if __name__ == "__main__":
