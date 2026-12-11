@@ -224,9 +224,66 @@ def main() -> None:
     if not args.skip_final_eval:
         print("\n=== FINAL TRUE AR 22-LAYER SINGLE-KV EVAL ===", flush=True)
         report = eval_ar_single_kv(wrapper, val_chunks, depths=(1, 2, 3, 4, 6))
+
+        # Auto-run AR 22-layer single-KV greedy generations at K=2, 3, 4
+        print("\n=== FINAL AR 22-LAYER SINGLE-KV SAMPLE GENERATIONS ===", flush=True)
+        eos = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
+        sample_prompts = [
+            "Explain Bayes' theorem in two short sentences.",
+            "Write a short Python function to check if a number is prime.",
+            "What does a single-byte XOR cipher do, and how do you break it in Python?",
+        ]
+        samples = {}
+        for ptxt in sample_prompts:
+            s = tok.apply_chat_template(
+                [{"role": "user", "content": ptxt}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            pids = tok(s, return_tensors="pt", add_special_tokens=False).input_ids.to("cuda")
+            samples[ptxt] = {}
+            for K in (2, 3, 4):
+                gids = wrapper.ar_generate(pids, max_new_tokens=96, K=K, eos_ids=eos)
+                gtxt = tok.decode(gids, skip_special_tokens=True).replace("\n", " ")
+                samples[ptxt][f"K={K}"] = gtxt
+                print(f"  [{ptxt[:28]} | K={K}] {gtxt[:180]}", flush=True)
+        report["samples"] = samples
+
         print(json.dumps(report, indent=2), flush=True)
         (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         maybe_push_hf(out_dir / "eval_report.json", args.hf_repo, "eval_report.json")
+
+        # Auto-merge LoRA into clean bf16 safetensors + deq_extras.pt and push to HF
+        print("\n=== AUTO-MERGE & EXPORT ===", flush=True)
+        merged_dir = out_dir / "merged"
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        wrapper.merge_lora_into_base()
+        model.save_pretrained(merged_dir, safe_serialization=True, max_shard_size="5GB")
+        tok.save_pretrained(merged_dir)
+        torch.save(
+            {"u_proj": wrapper.u_proj.state_dict(), "beta_logit": wrapper.beta_logit.detach().cpu()},
+            merged_dir / "deq_extras.pt",
+        )
+        deq_meta = {
+            "base_model": args.model,
+            "deq_map": "z_{k+1} = (1 - beta) * z_k + beta * Norm(F_W(z_k; KV_shared) + U(x))",
+            "kv_layers": model.config.num_hidden_layers,
+            "beta_mean": float(torch.sigmoid(wrapper.beta_logit).mean().item()),
+            "steps": args.steps,
+            "lipschitz": report.get("lipschitz"),
+        }
+        (merged_dir / "deq_config.json").write_text(json.dumps(deq_meta, indent=2), encoding="utf-8")
+        print(f"[merge] exported merged bf16 model + deq_extras.pt to {merged_dir}", flush=True)
+        if args.hf_repo and os.environ.get("HF_TOKEN"):
+            try:
+                from huggingface_hub import HfApi
+
+                api = HfApi(token=os.environ["HF_TOKEN"])
+                api.upload_folder(folder_path=str(merged_dir), repo_id=args.hf_repo, path_in_repo="merged")
+                print(f"[hf] uploaded merged model -> {args.hf_repo}/merged", flush=True)
+            except Exception as e:
+                print(f"[hf] merged upload failed (non-fatal): {e}", flush=True)
 
 
 if __name__ == "__main__":
