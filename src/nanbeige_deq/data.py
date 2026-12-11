@@ -37,7 +37,7 @@ def _format_chat(tok, messages: list[dict], enable_thinking: bool = False) -> li
 def load_wikitext_eval(tok, seq_len: int = 256, n_chunks: int = 12) -> list[torch.Tensor]:
     from datasets import load_dataset
 
-    ds = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+    ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     text = "\n".join(x["text"] for x in ds if x["text"].strip())
     all_ids = tok(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
     return [all_ids[i : i + seq_len].unsqueeze(0) for i in range(0, seq_len * n_chunks, seq_len)]
@@ -72,22 +72,22 @@ def build_mixed_train_chunks(
         print(f"[data] prose (fineweb-edu): {len(prose)} chunks", flush=True)
     except Exception as e:
         print(f"[data] fineweb-edu fallback to wikitext-2 ({e})", flush=True)
-        ds = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+        ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
         prose = _pack_ids((tok(x["text"], add_special_tokens=False).input_ids + eos for x in ds if x["text"].strip()), seq_len, n_prose)
     buckets.extend(prose)
 
-    # 2. Full Chat + Thinking traces (~30%)
+    # 2. Full Chat + Thinking traces (~30%, split 50/50 non-think chat + <think> reasoning)
     n_chat = int(target_chunks * 0.30)
     chat_chunks: list[torch.Tensor] = []
-    for ds_name, split, mode in [
-        ("HuggingFaceTB/smoltalk", "train", "messages"),
-        ("open-thoughts/OpenThoughts-114k", "train", "openthoughts"),
-        ("HuggingFaceH4/ultrachat_200k", "train_sft", "messages"),
+    for ds_name, cfg_name, split, mode, cap in [
+        ("HuggingFaceTB/smoltalk", "all", "train", "messages", n_chat // 2),
+        ("open-thoughts/OpenThoughts-114k", None, "train", "openthoughts", n_chat - n_chat // 2),
+        ("HuggingFaceH4/ultrachat_200k", None, "train_sft", "messages", n_chat),
     ]:
         if len(chat_chunks) >= n_chat:
             break
         try:
-            ds = load_dataset(ds_name, split=split, streaming=True)
+            ds = load_dataset(ds_name, cfg_name, split=split, streaming=True) if cfg_name else load_dataset(ds_name, split=split, streaming=True)
 
             def _iter_chat(d=ds, m=mode):
                 for row in d:
@@ -104,7 +104,8 @@ def build_mixed_train_chunks(
                         if msgs:
                             yield _format_chat(tok, msgs, enable_thinking=True) + eos
 
-            got = _pack_ids(_iter_chat(), seq_len, n_chat - len(chat_chunks))
+            want = min(cap, n_chat - len(chat_chunks))
+            got = _pack_ids(_iter_chat(), seq_len, want)
             chat_chunks.extend(got)
             print(f"[data] chat ({ds_name}): +{len(got)} chunks", flush=True)
         except Exception as e:
