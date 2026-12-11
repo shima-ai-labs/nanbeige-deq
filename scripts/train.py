@@ -139,9 +139,17 @@ def main() -> None:
         ckpt_mode=args.ckpt_mode,
     )
 
+    metrics_path = out_dir / "metrics.jsonl"
+
+    def log_metric(record: dict) -> None:
+        with open(metrics_path, "a", encoding="utf-8") as mf:
+            mf.write(json.dumps(record) + "\n")
+
     if start_step == 0:
         p0 = eval_parallel_depths(wrapper, val_chunks)
-        print(f"[STEP 0] beta={torch.sigmoid(wrapper.beta_logit).mean().item():.3f} | {p0}", flush=True)
+        b0 = torch.sigmoid(wrapper.beta_logit).mean().item()
+        print(f"[STEP 0] beta={b0:.3f} | {p0}", flush=True)
+        log_metric({"type": "eval", "step": 0, "beta_mean": b0, "depths": {str(k): v for k, v in p0.items()}})
 
     toks_per_step = args.batch_size * args.grad_accum * args.seq_len
     for step in range(start_step + 1, args.steps + 1):
@@ -155,17 +163,35 @@ def main() -> None:
             for k in acc:
                 acc[k] += m[k] / args.grad_accum
 
-        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0))
         opt.step()
         sched.step()
 
+        elapsed = time.time() - t0
+        tok_s = ((step - start_step) * toks_per_step) / max(elapsed, 1e-3)
+        vram_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
+        b_mean = torch.sigmoid(wrapper.beta_logit).mean().item()
+        lr_now = sched.get_last_lr()[0]
+
+        log_metric({
+            "type": "step",
+            "step": step,
+            "tokens_seen": step * toks_per_step,
+            "elapsed_s": round(elapsed, 1),
+            "tok_s": round(tok_s, 1),
+            "vram_gb": round(vram_gb, 2),
+            "beta_mean": round(b_mean, 4),
+            "grad_norm": round(grad_norm, 4),
+            "lr": lr_now,
+            **{k: round(v, 5) for k, v in acc.items()},
+        })
+
         if step % args.log_every == 0 or step == start_step + 1:
-            elapsed = time.time() - t0
-            tok_s = ((step - start_step) * toks_per_step) / max(elapsed, 1e-3)
+            eta_m = ((args.steps - step) * toks_per_step) / max(tok_s, 1.0) / 60.0
             print(
-                f"step {step:4d}/{args.steps} ({elapsed:6.0f}s, {tok_s:6.0f} tok/s) | "
+                f"step {step:4d}/{args.steps} ({elapsed:6.0f}s, {tok_s:6.0f} tok/s, ETA {eta_m:4.1f}m, {vram_gb:4.1f}GB) | "
                 f"kl={acc['kl']:.4f} drift={acc['drift']:.4f} spring={acc['spring']:.4f} "
-                f"lr={sched.get_last_lr()[0]:.1e}",
+                f"gnorm={grad_norm:.2f} beta={b_mean:.3f} lr={lr_now:.1e}",
                 flush=True,
             )
 
@@ -177,6 +203,7 @@ def main() -> None:
                 for k, v in pe.items()
             )
             print(f"[EVAL step {step}] beta={b_mean:.3f} | {summary}", flush=True)
+            log_metric({"type": "eval", "step": step, "beta_mean": b_mean, "depths": {str(k): v for k, v in pe.items()}})
 
         if step % args.save_every == 0 or step == args.steps:
             latest = out_dir / "latest.pt"
@@ -191,6 +218,7 @@ def main() -> None:
             torch.save(payload, latest)
             print(f"[ckpt] saved {latest} (step {step})", flush=True)
             maybe_push_hf(latest, args.hf_repo, f"checkpoints/step_{step:05d}.pt")
+            maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl")
 
     print("\n=== FINAL TRUE AR 22-LAYER SINGLE-KV EVAL ===", flush=True)
     report = eval_ar_single_kv(wrapper, val_chunks, depths=(1, 2, 3, 4, 6))
