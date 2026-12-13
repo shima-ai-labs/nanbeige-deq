@@ -57,7 +57,7 @@ def maybe_pull_latest_hf(out_dir: Path, hf_repo: str | None) -> Path | None:
         return None
 
 
-def maybe_push_hf(local_path: Path, hf_repo: str | None, path_in_repo: str) -> None:
+def maybe_push_hf(local_path: Path, hf_repo: str | None, path_in_repo: str, private: bool = True) -> None:
     if not hf_repo:
         return
     token = os.environ.get("HF_TOKEN")
@@ -68,7 +68,7 @@ def maybe_push_hf(local_path: Path, hf_repo: str | None, path_in_repo: str) -> N
         from huggingface_hub import HfApi
 
         api = HfApi(token=token)
-        api.create_repo(hf_repo, private=True, exist_ok=True)
+        api.create_repo(hf_repo, private=private, exist_ok=True)
         api.upload_file(path_or_fileobj=str(local_path), path_in_repo=path_in_repo, repo_id=hf_repo)
         print(f"[hf] backed up {path_in_repo} -> {hf_repo}", flush=True)
     except Exception as e:
@@ -108,9 +108,15 @@ def main() -> None:
     ap.add_argument("--w-hid", type=float, default=0.2)
     ap.add_argument("--w-drift", type=float, default=0.08)
     ap.add_argument("--w-spring", type=float, default=0.25)
+    ap.add_argument("--w-k1-kl", type=float, default=0.0, help="Anytime-depth K=1 KL weight")
+    ap.add_argument("--w-k2-aux", type=float, default=0.25, help="Aux K=2 KL weight when K_roll >= 3")
+    ap.add_argument("--w-z12", type=float, default=0.0, help="Gentle ||z_1 - stopgrad(z_2)||^2 manifold pull")
+    ap.add_argument("--k-choices", default="2,3", help="Comma-separated unroll depths sampled per microbatch")
+    ap.add_argument("--data-profile", choices=("default", "reasoning"), default="default")
     ap.add_argument("--spring-sigma", type=float, default=0.20)
     ap.add_argument("--spring-target-lip", type=float, default=0.55)
     ap.add_argument("--reg-frac", type=float, default=0.5)
+    ap.add_argument("--ar-kv-init", type=float, default=0.0, help="Initial AR-matched student KV prob (useful for warm-start)")
     ap.add_argument("--ar-kv-start", type=float, default=0.25, help="Progress frac to start AR-matched student KV")
     ap.add_argument("--ar-kv-max", type=float, default=0.75, help="Max prob of AR-matched student KV")
     ap.add_argument("--log-every", type=int, default=20)
@@ -118,8 +124,10 @@ def main() -> None:
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--hf-milestone-every", type=int, default=2000)
     ap.add_argument("--out-dir", default="checkpoints")
+    ap.add_argument("--init-from", default=None, help="Warm-start DEQ weights from checkpoint (fresh step=0 & optimizer)")
     ap.add_argument("--resume", default=None)
-    ap.add_argument("--hf-repo", default=None, help="Optional private HF repo for periodic checkpoint backup")
+    ap.add_argument("--hf-repo", default=None, help="Optional HF repo for periodic checkpoint backup")
+    ap.add_argument("--hf-public", action="store_true", help="Create HF repo as public instead of private")
     ap.add_argument("--skip-final-eval", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -205,7 +213,7 @@ def main() -> None:
 
     start_step = 0
     resume_path = Path(args.resume) if args.resume else (out_dir / "latest.pt")
-    if not resume_path.exists():
+    if not resume_path.exists() and not args.init_from:
         pulled = maybe_pull_latest_hf(out_dir, args.hf_repo)
         if pulled is not None:
             resume_path = pulled
@@ -220,20 +228,36 @@ def main() -> None:
                 s.load_state_dict(sd)
         start_step = int(ckpt.get("step", 0))
         print(f"[resume] restored from {resume_path} at step {start_step}", flush=True)
+    elif args.init_from:
+        init_ckpt = torch.load(args.init_from, map_location="cpu")
+        wrapper.load_state_dict_deq(init_ckpt["deq"] if "deq" in init_ckpt else init_ckpt)
+        print(
+            f"[warm-start] initialized DEQ weights from {args.init_from} "
+            f"(source step={init_ckpt.get('step')}); starting fresh at step 0",
+            flush=True,
+        )
 
-    train_chunks = build_mixed_train_chunks(tok, seq_len=args.seq_len, total_tokens=args.total_tokens, seed=args.seed)
+    train_chunks = build_mixed_train_chunks(
+        tok, seq_len=args.seq_len, total_tokens=args.total_tokens, seed=args.seed, profile=args.data_profile
+    )
     val_chunks = load_wikitext_eval(tok, seq_len=256, n_chunks=12)
 
+    k_choices = tuple(int(x) for x in args.k_choices.split(",") if x.strip())
     loss_cfg = SpringLossConfig(
         w_kl=args.w_kl,
         w_hid=args.w_hid,
         w_drift=args.w_drift,
         w_spring=args.w_spring,
+        w_k1_kl=args.w_k1_kl,
+        w_k2_aux=args.w_k2_aux,
+        w_z12=args.w_z12,
         spring_sigma=args.spring_sigma,
         spring_target_lip=args.spring_target_lip,
+        k_choices=k_choices,
         ckpt_mode=args.ckpt_mode,
         reg_frac=args.reg_frac,
     )
+    hf_private = not args.hf_public
 
     metrics_path = out_dir / "metrics.jsonl"
 
@@ -258,15 +282,15 @@ def main() -> None:
     for step in range(start_step + 1, args.steps + 1):
         for o in opts:
             o.zero_grad(set_to_none=True)
-        acc = {"loss": 0.0, "kl": 0.0, "hid": 0.0, "drift": 0.0, "spring": 0.0, "spring_ratio": 0.0}
+        acc = {"loss": 0.0, "kl": 0.0, "kl1": 0.0, "hid": 0.0, "drift": 0.0, "spring": 0.0, "spring_ratio": 0.0}
 
-        # Linearly ramp AR-matched student KV probability after warmup
+        # Linearly ramp AR-matched student KV probability from ar_kv_init -> ar_kv_max
         prog = step / max(1, args.steps)
         if prog <= args.ar_kv_start:
-            ar_kv_p = 0.0
+            ar_kv_p = args.ar_kv_init
         else:
             ramp = min(1.0, (prog - args.ar_kv_start) / max(0.05, 0.60 - args.ar_kv_start))
-            ar_kv_p = ramp * args.ar_kv_max
+            ar_kv_p = args.ar_kv_init + ramp * (args.ar_kv_max - args.ar_kv_init)
 
         for _ in range(args.grad_accum):
             batch = torch.stack([random.choice(train_chunks) for _ in range(args.batch_size)], dim=0).to("cuda")
@@ -318,14 +342,19 @@ def main() -> None:
             )
 
         if step % args.eval_every == 0 or step == args.steps:
+            ar_eval_depths = (1, 2, 3) if args.w_k1_kl > 0.0 else (2, 3)
             with amp_ctx():
                 pe = eval_parallel_depths(wrapper, val_chunks)
-                ar_quick = eval_ar_single_kv(wrapper, val_chunks, depths=(2, 3), seq_len=128, max_chunks=2)
+                ar_quick = eval_ar_single_kv(wrapper, val_chunks, depths=ar_eval_depths, seq_len=128, max_chunks=2)
             b_mean = torch.sigmoid(wrapper.beta_logit).mean().item()
             ar2, ar3 = ar_quick["ar_depths"][2], ar_quick["ar_depths"][3]
+            k1_str = ""
+            if 1 in ar_quick["ar_depths"]:
+                ar1 = ar_quick["ar_depths"][1]
+                k1_str = f"K=1: PPL={ar1['ppl']:.1f} KL={ar1['kl']:.2f} | "
             summary = (
-                f"AR22 K=2: PPL={ar2['ppl']:.1f} KL={ar2['kl']:.3f} top1={100*ar2['top1_agree']:.1f}% | "
-                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} d={ar3['last_rel_diff']:.3f} | lip={ar_quick['lipschitz']:.3f}"
+                f"AR22 {k1_str}K=2: PPL={ar2['ppl']:.1f} KL={ar2['kl']:.3f} top1={100*ar2['top1_agree']:.1f}% | "
+                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} top1={100*ar3['top1_agree']:.1f}% d={ar3['last_rel_diff']:.3f} | lip={ar_quick['lipschitz']:.3f}"
             )
             print(f"[EVAL step {step}] beta={b_mean:.3f} | {summary}", flush=True)
             log_metric({
@@ -336,7 +365,7 @@ def main() -> None:
                 "ar": {str(k): v for k, v in ar_quick["ar_depths"].items()},
                 "lipschitz": ar_quick["lipschitz"],
             })
-            maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl")
+            maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl", private=hf_private)
 
         if step % args.save_every == 0 or step == args.steps:
             deq_bf16 = _cast_state_bf16(wrapper.state_dict_deq())
@@ -358,13 +387,13 @@ def main() -> None:
                 latest = out_dir / "latest.pt"
                 torch.save(full_payload, latest)
                 print(f"[ckpt] saved {latest} (step {step})", flush=True)
-                maybe_push_hf(latest, args.hf_repo, f"checkpoints/step_{step:05d}.pt")
+                maybe_push_hf(latest, args.hf_repo, f"checkpoints/step_{step:05d}.pt", private=hf_private)
             else:
                 print(f"[ckpt] saved {latest_weights} bf16 weights (step {step})", flush=True)
-                maybe_push_hf(latest_weights, args.hf_repo, "checkpoints/latest_weights.pt")
+                maybe_push_hf(latest_weights, args.hf_repo, "checkpoints/latest_weights.pt", private=hf_private)
                 if step % args.hf_milestone_every == 0 or step == args.steps:
-                    maybe_push_hf(latest_weights, args.hf_repo, f"checkpoints/step_{step:05d}.pt")
-            maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl")
+                    maybe_push_hf(latest_weights, args.hf_repo, f"checkpoints/step_{step:05d}.pt", private=hf_private)
+            maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl", private=hf_private)
 
     if not args.skip_final_eval:
         print("\n=== FINAL TRUE AR 22-LAYER SINGLE-KV EVAL ===", flush=True)
@@ -397,7 +426,7 @@ def main() -> None:
 
         print(json.dumps(report, indent=2), flush=True)
         (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        maybe_push_hf(out_dir / "eval_report.json", args.hf_repo, "eval_report.json")
+        maybe_push_hf(out_dir / "eval_report.json", args.hf_repo, "eval_report.json", private=hf_private)
 
         # Export clean bf16 safetensors + deq_extras.pt and push to HF
         print("\n=== AUTO-MERGE & EXPORT ===", flush=True)
@@ -432,6 +461,7 @@ def main() -> None:
                 from huggingface_hub import HfApi
 
                 api = HfApi(token=os.environ["HF_TOKEN"])
+                api.create_repo(args.hf_repo, private=hf_private, exist_ok=True)
                 api.upload_folder(folder_path=str(merged_dir), repo_id=args.hf_repo, path_in_repo="merged")
                 print(f"[hf] uploaded merged model -> {args.hf_repo}/merged", flush=True)
             except Exception as e:

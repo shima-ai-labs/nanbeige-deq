@@ -17,6 +17,9 @@ class SpringLossConfig:
     w_hid: float = 0.2
     w_drift: float = 0.08
     w_spring: float = 0.25
+    w_k1_kl: float = 0.0  # Anytime-depth K=1 KL weight (e.g. 0.15 makes K=1 usable & aligns KV(z_1)≈KV(z_2))
+    w_k2_aux: float = 0.25  # Auxiliary K=2 KL weight when K_roll >= 3
+    w_z12: float = 0.0  # Gentle ||z_1 - stopgrad(z_2)||^2 pull to unify K=2 & K=3 KV manifolds
     spring_sigma: float = 0.20
     spring_target_lip: float = 0.55  # Hinge target contraction ratio (<=0 uses legacy MSE)
     k_choices: tuple[int, ...] = (2, 3)
@@ -88,20 +91,46 @@ def compute_spring_losses(
             kv_star = wrapper.extract_kv_star(z_eq, pos)
 
     z = wrapper.init_state(x)
+    z_k1 = None
     z_k2 = None
     for k in range(K_roll):
         z = wrapper.deq_step(z, x, pos, kv_star=kv_star, ckpt_mode=cfg.ckpt_mode)
-        if k == 1:
+        if k == 0:
+            z_k1 = z
+        elif k == 1:
             z_k2 = z
 
-    l_kl = _chunked_kl_loss(wrapper.model.lm_head, z, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens)
-    if K_roll > 2 and z_k2 is not None:
+    l_kl_final = _chunked_kl_loss(
+        wrapper.model.lm_head, z, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
+    )
+    l_kl = l_kl_final
+    kl1_val = 0.0
+    if K_roll >= 3 and z_k2 is not None and cfg.w_k2_aux > 0.0:
         l_kl2 = _chunked_kl_loss(
             wrapper.model.lm_head, z_k2, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
         )
-        l_kl = 0.7 * l_kl + 0.3 * l_kl2
+        if cfg.w_k1_kl > 0.0 and z_k1 is not None:
+            l_kl1 = _chunked_kl_loss(
+                wrapper.model.lm_head, z_k1, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
+            )
+            kl1_val = l_kl1.item()
+            w_main = max(0.1, 1.0 - cfg.w_k1_kl - cfg.w_k2_aux)
+            l_kl = w_main * l_kl_final + cfg.w_k2_aux * l_kl2 + cfg.w_k1_kl * l_kl1
+        else:
+            l_kl = (1.0 - cfg.w_k2_aux) * l_kl_final + cfg.w_k2_aux * l_kl2
+    elif K_roll == 2 and cfg.w_k1_kl > 0.0 and z_k1 is not None:
+        l_kl1 = _chunked_kl_loss(
+            wrapper.model.lm_head, z_k1, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
+        )
+        kl1_val = l_kl1.item()
+        l_kl = (1.0 - cfg.w_k1_kl) * l_kl_final + cfg.w_k1_kl * l_kl1
 
     l_hid = F.mse_loss(z.float(), z_T.float())
+    l_z12 = (
+        F.mse_loss(z_k1.float(), z_k2.detach().float())
+        if (cfg.w_z12 > 0.0 and z_k1 is not None and z_k2 is not None)
+        else z.new_zeros((), dtype=torch.float32)
+    )
 
     # Slice batch for drift + spring regularizers to halve regularizer compute
     b_reg = max(1, min(bsz, int(round(bsz * cfg.reg_frac))))
@@ -132,10 +161,12 @@ def compute_spring_losses(
         + cfg.w_hid * l_hid
         + cfg.w_drift * l_drift
         + cfg.w_spring * l_spring
+        + cfg.w_z12 * l_z12
     )
     metrics = {
         "loss": total.item(),
         "kl": l_kl.item(),
+        "kl1": kl1_val,
         "hid": l_hid.item(),
         "drift": l_drift.item(),
         "spring": l_spring.item(),
