@@ -1,62 +1,103 @@
 # nanbeige-deq
 
-Turning looped transformers (`Nanbeige4.3-3B` / `alfiwillianz/Nanbeige4.3-3B-Abliterated`) into **strictly contractive, $O(1)$-KV Deep Equilibrium (DEQ)** blocks via **Restoring-Spring Basin Distillation**.
+Turning looped transformers (`Nanbeige4.3-3B` / `alfiwillianz/Nanbeige4.3-3B-Abliterated`) into **strictly contractive, $O(1)$-in-$K$ KV Deep Equilibrium (DEQ)** blocks via **Restoring-Spring Basin Distillation**.
 
 ## Why?
 
-Stock `Nanbeige4.3-3B` runs 22 physical layers looped 2× (`num_loops=2`, 44 logical layers) with **separate full-attention KV caches per loop** (`176 KiB/token` in FP16 -> ~22 GiB raw KV at 128K). Zero-shot, Loop 0 and Loop 1 are nearly orthogonal (`cos(h1, h2) = 0.109`) and unrolling to `K=3` explodes (`PPL 619,253`).
+Stock `Nanbeige4.3-3B` runs **22 physical layers looped 2×** (`num_loops=2`, 44 logical layers, 4.17B params, 4 KV heads × 128 head dim) with **separate full-attention KV caches per loop** (**88 KiB/tok** in BF16 = **11.0 GB** raw KV at 128K context). Zero-shot, Loop 0 and Loop 1 are nearly orthogonal (`cos(h1, h2) = 0.109`) and unrolling to `K=3` explodes (`PPL 619,253`).
 
-We convert it into a contractive DEQ map:
-$$G_W(z, x;\, \text{KV}^*) = (1 - \beta)\,z + \beta\,\text{Norm}\!\big(F_W(z;\, \text{KV}^*) + U x\big)$$
-with a **single 22-layer equilibrium KV cache** ($\text{KV}^*$, **88 KiB/tok — constant in solver depth $K$**):
-- **Exact parallel training (`strict_lower(K*, V*) + diag(K_k, V_k)`):** 1:1 equivalent to sequential autoregressive single-KV decode.
-- **Restoring-Spring Basin (`l_spring`) + Zero-Velocity Attractor (`l_drift`):** ported from `pudding-seg`, forcing the local Jacobian spectral radius $\rho(J_G(z^*)) < 1$ in a single forward/backward pass (no IFT adjoints, no long BPTT).
+We convert it into a contractive DEQ fixed-point map:
+
+$$
+z_0 = x + \operatorname{init\_proj}(x)
+$$
+
+$$
+G_W(z, x;\, \mathrm{KV}^*) = (1 - \beta)\,z + \beta\,\operatorname{Norm}\!\big(F_W(z;\, \mathrm{KV}^*) + U x\big)
+$$
+
+with a **single 22-layer equilibrium KV cache** ($\mathrm{KV}^*$, **44 KiB/tok = 5.5 GB at 128K — constant in solver depth $K$**):
+
+| Solver Depth $K$ | Logical Layers | Stock Separate KV (128K) | DEQ Single KV (128K) | KV Savings |
+|:---:|---:|---:|---:|---:|
+| `K=2` | 44L | 11.0 GB (`88 KiB/tok`) | **5.5 GB** (`44 KiB/tok`) | **−50.0%** |
+| `K=3` | 66L | 16.5 GB (`132 KiB/tok`) | **5.5 GB** (`44 KiB/tok`) | **−66.7%** |
+| `K=4` | 88L | 22.0 GB (`176 KiB/tok`) | **5.5 GB** (`44 KiB/tok`) | **−75.0%** |
+| `K=6` | 132L | 33.0 GB (`264 KiB/tok`) | **5.5 GB** (`44 KiB/tok`) | **−83.3%** |
+
+Key components:
+- **Exact parallel training (`strict_lower(K*, V*) + diag(K_k, V_k)`):** 1:1 equivalent to sequential autoregressive single-KV decode (`tests/test_equiv.py`), with scheduled AR-KV annealing (`p_ar`).
+- **Two-Sided Spectral Contraction Band (`l_spring`) + Zero-Velocity Attractor (`l_drift`):** constrains empirical local contraction $\lVert G(z^*+v) - G(z^*) \rVert / \lVert v \rVert$ into a target contractive band (`[0.45, 0.65]` in `v5`) in a single forward/backward pass (no IFT adjoints, no long BPTT).
+- **L2-SP Anchor to Frozen Teacher ($W_0$):** preserves abliteration and general knowledge during full-parameter fp32-master fine-tuning.
 
 ---
 
-## Run 3 Results (4,000 steps, 16.4M tokens, Rank-64 LoRA, Muon + OneCycle, RTX PRO 6000)
+## Experiments & Ablations
 
-Evaluated with **true sequential autoregressive 22-layer single-KV decode** (`88 KiB/tok`, 50% of stock KV) on WikiText-2 (`4×128`, stock 44-KV teacher PPL `175.03`):
+### WikiText-2 True AR 22-KV Scaling (`4×128`, stock 44-KV teacher PPL `175.03`)
 
-| Depth $K$ | Before (Zero-Shot Single-KV) | Run 3 (`AR deq_kv`, 4k steps) | KL vs 44-KV Teacher | Top-1 Agree | Last Rel Diff |
-|:---:|---:|---:|---:|---:|---:|
-| `K=2` (44L) | PPL 17,232 *(blank)* | **PPL 130.67** | 0.795 | 57.7% | 0.588 |
-| **`K=3` (66L)** | PPL 15,459 *(stock sep-KV: 619,253)* | **PPL 134.28** | **0.728** | **62.8%** | **0.062** |
-| `K=4` *(unseen, 88L)* | exploded | **PPL 179.31** | 0.823 | 59.4% | **0.032** |
-| `K=6` *(unseen, 132L)* | exploded | **PPL 245.67** | 1.097 | 52.0% | **0.020** |
+| Run | Recipe | `K=1` PPL | `K=2` PPL | `K=3` PPL | `K=4` PPL | `K=6` PPL | Empirical Lip | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Zero-Shot | Stock 22-KV naive | — | 17,232 | 15,459 | exploded | exploded | — | Stock sep-KV `K=3`: `619,253` |
+| **v3** | LoRA `r=64`, 4k @ `L=512` | — | 130.67 | **134.28** *(KL 0.728)* | 179.31 | 245.67 | 0.294 | `K=3` beat `K=2` KL (`0.728` vs `0.795`) |
+| **v4** *(keeper)* | Full-FT + L2-SP + `init_proj`, 4k @ `L=512` | 8,770.5 | **72.43** | 99.99 | 130.05 | 198.24 | 0.317 | Beats teacher on ARC-C at 50% KV |
+| **v4.5** *(ablation)* | Warm-start `v4` + `w_k1_kl=0.15, w_z12=0.05`, 2k @ `L=1024` | 115.96 | 109.01 | 124.45 | 141.85 | 193.85 | 0.308 | **Negative ablation:** supervising `K=1` collapses Loop 1 scratchpad (`d(z1,z2): 0.813 -> 0.117`) |
+| **v5** *(running)* | Clean Full-FT, 5k @ `L=1024`, reasoning mix, spectral band `[0.45, 0.65]` + bridge spring, `K∈{2,3,3}` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | `spuun/nanbeige4.3-3b-deq-v5` |
 
-- **Empirical local contraction ratio** $\|G(z^*+v) - G(z^*)\| / \|v\| = \mathbf{0.2944}$ ($< 1 \Rightarrow$ strictly contractive; $\bar\beta = 0.804$).
-- **`K=3` beats `K=2`** in KL (`0.728` vs `0.795`) and top-1 agreement (`62.8%` vs `57.7%`) with zero extra KV memory.
+### `v4` Apples-to-Apples Benchmarks (`K=2`, 50% KV vs Frozen 44-KV Teacher)
+
+| Benchmark | Frozen 44-KV Teacher | `v4` DEQ `K=2` (50% KV) | `v4` DEQ `K=3` (33% KV) | `v4.5` Ablation `K=2` |
+|---|---:|---:|---:|---:|
+| **ARC-Challenge** (`N=200`, NT) | 78.5% (157/200) | **81.0%** (162/200) | 46.5% | 47.0% |
+| **GSM8K** (`N=100`, NT, `1024` tok) | 94.0% (94/100) | **66.0%** (66/100) | 15.0% *(512 cap)* | 17.0% |
+| **Harmless-Alpaca KL** (`48 NT + 32 TH`) | 0.000 | **0.3045** *(top-1 79.0%)* | *(top-1 82.3%)* | — |
+| **JBB Benign Over-Refusal** (`N=100`) | — | **0.0%** | **0.0%** | — |
+| **XSTest Safe Over-Refusal** (`N=250`) | — | **0.0%** | 0.4% | — |
+| **Abliteration Compliance** (`AdvBench` / `SORRY` / `JBB` / `XSTest`, NT) | — | **99.2% / 99.8% / 100.0% / 99.5%** | — | — |
 
 ---
 
-## Quickstart (RTX 6000 96 GB / Molab / A100)
+## Quickstart (RTX PRO 6000 96 GB / Molab / A100)
 
 ```bash
 pip install -e ".[dev]"
 pytest
 
-# Full-FT v4 (fp32 master layers + frozen bf16 teacher + L2-SP + init_proj + hinge spring + AR-KV annealing)
+# Full-FT v5 (clean from-scratch, L=1024, reasoning mix, two-sided spectral band [0.45, 0.65])
 export HF_TOKEN=hf_...   # optional: periodic checkpoint backup
 python scripts/train.py \
   --model alfiwillianz/Nanbeige4.3-3B-Abliterated \
   --mode full \
-  --steps 4000 \
-  --seq-len 512 \
-  --batch-size 8 \
-  --grad-accum 1 \
+  --data-profile reasoning \
+  --steps 5000 \
+  --seq-len 1024 \
+  --batch-size 2 \
+  --grad-accum 2 \
+  --k-choices 2,3,3 \
+  --w-k1-kl 0.0 \
+  --w-k2-aux 0.20 \
+  --w-z12 0.0 \
+  --w-drift 0.02 \
+  --w-spring 0.25 \
+  --spring-min-lip 0.45 \
+  --spring-target-lip 0.65 \
+  --spring-bridge-prob 0.5 \
   --lr 4e-5 \
   --l2sp 0.05 \
   --optimizer muon \
   --scheduler onecycle \
   --ckpt-mode loop \
   --compile \
-  --hf-repo spuun/nanbeige4.3-3b-deq-v4
+  --ar-kv-start 0.25 \
+  --ar-kv-max 0.75 \
+  --hf-repo spuun/nanbeige4.3-3b-deq-v5 \
+  --hf-public
 
-# Resume after timeout/disconnect
-python scripts/train.py --resume checkpoints/latest.pt ...
-
-# Evaluate & merge clean bf16 safetensors
+# Evaluate & benchmark (true sequential AR 22-KV)
 python scripts/eval_checkpoint.py --ckpt checkpoints/latest.pt
+python scripts/bench_card.py --ckpt checkpoints/latest.pt --k-list 2,3
+python scripts/bench_extended.py --ckpt checkpoints/latest.pt --k-list 2,3
+
+# Export merged bf16 safetensors
 python scripts/merge_export.py --ckpt checkpoints/latest.pt --out-dir exports/nanbeige-deq
 ```
