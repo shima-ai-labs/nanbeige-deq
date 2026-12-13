@@ -1,8 +1,9 @@
-"""Resumable Restoring-Spring DEQ trainer (tuned for 96 GB RTX 6000 / A100)."""
+"""Resumable Restoring-Spring DEQ trainer (Full-FT w/ fp32 master + L2-SP or LoRA, Muon + OneCycle)."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -40,10 +41,14 @@ def maybe_pull_latest_hf(out_dir: Path, hf_repo: str | None) -> Path | None:
         from huggingface_hub import HfApi, hf_hub_download
 
         api = HfApi(token=token)
-        files = [f for f in api.list_repo_files(hf_repo) if f.startswith("checkpoints/step_") and f.endswith(".pt")]
-        if not files:
+        files = api.list_repo_files(hf_repo)
+        step_files = sorted(f for f in files if f.startswith("checkpoints/step_") and f.endswith(".pt"))
+        if "checkpoints/latest_weights.pt" in files:
+            latest_remote = "checkpoints/latest_weights.pt"
+        elif step_files:
+            latest_remote = step_files[-1]
+        else:
             return None
-        latest_remote = sorted(files)[-1]
         print(f"[hf] pulling latest checkpoint {latest_remote} from {hf_repo}...", flush=True)
         dl = hf_hub_download(repo_id=hf_repo, filename=latest_remote, token=token, local_dir=str(out_dir / "_hf_dl"))
         return Path(dl)
@@ -70,28 +75,48 @@ def maybe_push_hf(local_path: Path, hf_repo: str | None, path_in_repo: str) -> N
         print(f"[hf] backup failed (non-fatal): {e}", flush=True)
 
 
+def _cast_state_bf16(deq_state: dict) -> dict:
+    """Downcast full-FT layers to bf16 for compact checkpoint storage on disk/HF."""
+    out = dict(deq_state)
+    if "layers" in out:
+        out["layers"] = {k: v.to(torch.bfloat16) for k, v in out["layers"].items()}
+    if "norm" in out:
+        out["norm"] = {k: v.to(torch.bfloat16) for k, v in out["norm"].items()}
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="alfiwillianz/Nanbeige4.3-3B-Abliterated")
+    ap.add_argument("--mode", choices=("full", "lora"), default="full")
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=1)
-    ap.add_argument("--total-tokens", type=int, default=20_000_000)
+    ap.add_argument("--total-tokens", type=int, default=24_000_000)
     ap.add_argument("--rank", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--lr", type=float, default=4e-5)
+    ap.add_argument("--adapter-lr-mult", type=float, default=4.0)
+    ap.add_argument("--l2sp", type=float, default=0.05, help="L2-SP anchor decay toward frozen teacher W_0 (full mode)")
     ap.add_argument("--optimizer", choices=("adamw", "muon"), default="muon")
     ap.add_argument("--scheduler", choices=("onecycle", "cosine"), default="onecycle")
     ap.add_argument("--pct-start", type=float, default=0.05)
     ap.add_argument("--ckpt-mode", choices=("none", "loop", "layer"), default="loop")
+    ap.add_argument("--compile", action="store_true", help="torch.compile hot eq-KV attention kernel")
+    ap.add_argument("--no-init-proj", action="store_true")
     ap.add_argument("--w-kl", type=float, default=1.0)
     ap.add_argument("--w-hid", type=float, default=0.2)
-    ap.add_argument("--w-drift", type=float, default=0.1)
+    ap.add_argument("--w-drift", type=float, default=0.08)
     ap.add_argument("--w-spring", type=float, default=0.25)
     ap.add_argument("--spring-sigma", type=float, default=0.20)
-    ap.add_argument("--log-every", type=int, default=25)
-    ap.add_argument("--eval-every", type=int, default=250)
-    ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--spring-target-lip", type=float, default=0.55)
+    ap.add_argument("--reg-frac", type=float, default=0.5)
+    ap.add_argument("--ar-kv-start", type=float, default=0.25, help="Progress frac to start AR-matched student KV")
+    ap.add_argument("--ar-kv-max", type=float, default=0.75, help="Max prob of AR-matched student KV")
+    ap.add_argument("--log-every", type=int, default=20)
+    ap.add_argument("--eval-every", type=int, default=200)
+    ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--hf-milestone-every", type=int, default=2000)
     ap.add_argument("--out-dir", default="checkpoints")
     ap.add_argument("--resume", default=None)
     ap.add_argument("--hf-repo", default=None, help="Optional private HF repo for periodic checkpoint backup")
@@ -101,39 +126,80 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
 
-    print(f"[init] loading {args.model}...", flush=True)
+    print(f"[init] loading {args.model} (mode={args.mode})...", flush=True)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     model = load_model_cuda(args.model)
-    wrapper = DEQWrapper(model, rank=args.rank)
+    teacher_model = None
+    if args.mode == "full":
+        print("[init] loading frozen bf16 teacher copy (~8.3 GB) + promoting 22 student layers to fp32 master...", flush=True)
+        teacher_model = load_model_cuda(args.model)
+        # Keep embed_tokens & lm_head in bf16 (frozen); promote trainable 22 layers + norm to fp32 master
+        model.model.layers.float()
+        model.model.norm.float()
+
+    wrapper = DEQWrapper(
+        model,
+        rank=args.rank,
+        mode=args.mode,
+        teacher_model=teacher_model,
+        use_init_proj=not args.no_init_proj,
+    )
+    if args.compile:
+        wrapper.compile_kernels()
+
     trainable = wrapper.trainable_parameters()
-    print(f"[init] trainable params: {sum(p.numel() for p in trainable)/1e6:.2f}M (r={args.rank})", flush=True)
+    anchor_pairs = wrapper.l2sp_anchor_pairs()
+    print(
+        f"[init] trainable params: {sum(p.numel() for p in trainable)/1e6:.2f}M "
+        f"(mode={args.mode}, rank={args.rank}, init_proj={wrapper.init_proj is not None}, l2sp_pairs={len(anchor_pairs)})",
+        flush=True,
+    )
+
+    adapter_2d = [wrapper.u_proj.weight]
+    if wrapper.init_proj is not None:
+        adapter_2d.append(wrapper.init_proj.weight)
+    adapter_ids = {id(p) for p in adapter_2d}
+    adapter_lr = min(args.lr * args.adapter_lr_mult, 3e-4) if args.mode == "full" else args.lr
 
     if args.optimizer == "muon":
-        p2d = [p for p in trainable if p.ndim == 2]
+        base_2d = [p for p in trainable if p.ndim == 2 and id(p) not in adapter_ids]
         p1d = [p for p in trainable if p.ndim != 2]
+        muon_groups = []
+        if base_2d:
+            muon_groups.append({"params": base_2d, "lr": args.lr, "weight_decay": 0.0 if args.mode == "full" else 0.01})
+        if adapter_2d:
+            muon_groups.append({"params": adapter_2d, "lr": adapter_lr, "weight_decay": 0.01})
         opts = [
-            torch.optim.Muon(p2d, lr=args.lr, weight_decay=0.01, momentum=0.95, nesterov=True, adjust_lr_fn="match_rms_adamw"),
-            torch.optim.AdamW(p1d, lr=min(args.lr, 1e-4), weight_decay=0.0),
+            torch.optim.Muon(
+                muon_groups, lr=args.lr, weight_decay=0.0, momentum=0.95, nesterov=True, adjust_lr_fn="match_rms_adamw"
+            ),
+            torch.optim.AdamW(p1d, lr=min(adapter_lr, 1e-4), weight_decay=0.0),
         ]
     else:
-        opts = [torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)]
+        opts = [torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0 if args.mode == "full" else 0.01)]
 
     if args.scheduler == "onecycle":
         scheds = [
             torch.optim.lr_scheduler.OneCycleLR(
-                o, max_lr=o.defaults["lr"], total_steps=args.steps,
-                pct_start=args.pct_start, anneal_strategy="cos",
-                div_factor=10.0, final_div_factor=25.0,
+                o,
+                max_lr=[g["lr"] for g in o.param_groups],
+                total_steps=args.steps,
+                pct_start=args.pct_start,
+                anneal_strategy="cos",
+                div_factor=10.0,
+                final_div_factor=25.0,
             )
             for o in opts
         ]
     else:
         scheds = [
-            torch.optim.lr_scheduler.CosineAnnealingLR(o, T_max=args.steps, eta_min=o.defaults["lr"] * 0.05)
+            torch.optim.lr_scheduler.CosineAnnealingLR(o, T_max=args.steps, eta_min=args.lr * 0.05)
             for o in opts
         ]
 
@@ -149,13 +215,9 @@ def main() -> None:
         if "opts" in ckpt and len(ckpt["opts"]) == len(opts):
             for o, sd in zip(opts, ckpt["opts"]):
                 o.load_state_dict(sd)
-        elif "opt" in ckpt and len(opts) == 1:
-            opts[0].load_state_dict(ckpt["opt"])
         if "scheds" in ckpt and len(ckpt["scheds"]) == len(scheds):
             for s, sd in zip(scheds, ckpt["scheds"]):
                 s.load_state_dict(sd)
-        elif "sched" in ckpt and len(scheds) == 1:
-            scheds[0].load_state_dict(ckpt["sched"])
         start_step = int(ckpt.get("step", 0))
         print(f"[resume] restored from {resume_path} at step {start_step}", flush=True)
 
@@ -168,7 +230,9 @@ def main() -> None:
         w_drift=args.w_drift,
         w_spring=args.w_spring,
         spring_sigma=args.spring_sigma,
+        spring_target_lip=args.spring_target_lip,
         ckpt_mode=args.ckpt_mode,
+        reg_frac=args.reg_frac,
     )
 
     metrics_path = out_dir / "metrics.jsonl"
@@ -177,8 +241,15 @@ def main() -> None:
         with open(metrics_path, "a", encoding="utf-8") as mf:
             mf.write(json.dumps(record) + "\n")
 
+    amp_ctx = (
+        (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16))
+        if torch.cuda.is_available()
+        else contextlib.nullcontext
+    )
+
     if start_step == 0:
-        p0 = eval_parallel_depths(wrapper, val_chunks)
+        with amp_ctx():
+            p0 = eval_parallel_depths(wrapper, val_chunks)
         b0 = torch.sigmoid(wrapper.beta_logit).mean().item()
         print(f"[STEP 0] beta={b0:.3f} | {p0}", flush=True)
         log_metric({"type": "eval", "step": 0, "beta_mean": b0, "depths": {str(k): v for k, v in p0.items()}})
@@ -186,26 +257,42 @@ def main() -> None:
     toks_per_step = args.batch_size * args.grad_accum * args.seq_len
     for step in range(start_step + 1, args.steps + 1):
         for o in opts:
-            o.zero_grad()
-        acc = {"loss": 0.0, "kl": 0.0, "hid": 0.0, "drift": 0.0, "spring": 0.0}
+            o.zero_grad(set_to_none=True)
+        acc = {"loss": 0.0, "kl": 0.0, "hid": 0.0, "drift": 0.0, "spring": 0.0, "spring_ratio": 0.0}
+
+        # Linearly ramp AR-matched student KV probability after warmup
+        prog = step / max(1, args.steps)
+        if prog <= args.ar_kv_start:
+            ar_kv_p = 0.0
+        else:
+            ramp = min(1.0, (prog - args.ar_kv_start) / max(0.05, 0.60 - args.ar_kv_start))
+            ar_kv_p = ramp * args.ar_kv_max
 
         for _ in range(args.grad_accum):
             batch = torch.stack([random.choice(train_chunks) for _ in range(args.batch_size)], dim=0).to("cuda")
-            loss, m = compute_spring_losses(wrapper, batch, loss_cfg)
+            with amp_ctx():
+                loss, m = compute_spring_losses(wrapper, batch, loss_cfg, ar_kv_prob=ar_kv_p)
             (loss / args.grad_accum).backward()
             for k in acc:
                 acc[k] += m[k] / args.grad_accum
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0))
+        lr_now = scheds[0].get_last_lr()[0]
         for o, s in zip(opts, scheds):
             o.step()
             s.step()
+
+        # L2-SP: decay full-FT weights gently toward frozen teacher W_0 instead of 0
+        if anchor_pairs and args.l2sp > 0.0:
+            alpha_l2sp = lr_now * args.l2sp
+            with torch.no_grad():
+                for ps, pt in anchor_pairs:
+                    ps.data.add_(pt.data.to(ps.dtype) - ps.data, alpha=alpha_l2sp)
 
         elapsed = time.time() - t0
         tok_s = ((step - start_step) * toks_per_step) / max(elapsed, 1e-3)
         vram_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
         b_mean = torch.sigmoid(wrapper.beta_logit).mean().item()
-        lr_now = scheds[0].get_last_lr()[0]
 
         log_metric({
             "type": "step",
@@ -217,6 +304,7 @@ def main() -> None:
             "beta_mean": round(b_mean, 4),
             "grad_norm": round(grad_norm, 4),
             "lr": lr_now,
+            "ar_kv_p": round(ar_kv_p, 3),
             **{k: round(v, 5) for k, v in acc.items()},
         })
 
@@ -224,19 +312,20 @@ def main() -> None:
             eta_m = ((args.steps - step) * toks_per_step) / max(tok_s, 1.0) / 60.0
             print(
                 f"step {step:4d}/{args.steps} ({elapsed:6.0f}s, {tok_s:6.0f} tok/s, ETA {eta_m:4.1f}m, {vram_gb:4.1f}GB) | "
-                f"kl={acc['kl']:.4f} drift={acc['drift']:.4f} spring={acc['spring']:.4f} "
-                f"gnorm={grad_norm:.2f} beta={b_mean:.3f} lr={lr_now:.1e}",
+                f"kl={acc['kl']:.4f} dr={acc['drift']:.4f} sp={acc['spring']:.4f} (r={acc['spring_ratio']:.2f}) "
+                f"gn={grad_norm:.2f} b={b_mean:.3f} lr={lr_now:.1e} p_ar={ar_kv_p:.2f}",
                 flush=True,
             )
 
         if step % args.eval_every == 0 or step == args.steps:
-            pe = eval_parallel_depths(wrapper, val_chunks)
-            ar_quick = eval_ar_single_kv(wrapper, val_chunks, depths=(2, 3), seq_len=128, max_chunks=2)
+            with amp_ctx():
+                pe = eval_parallel_depths(wrapper, val_chunks)
+                ar_quick = eval_ar_single_kv(wrapper, val_chunks, depths=(2, 3), seq_len=128, max_chunks=2)
             b_mean = torch.sigmoid(wrapper.beta_logit).mean().item()
             ar2, ar3 = ar_quick["ar_depths"][2], ar_quick["ar_depths"][3]
             summary = (
                 f"AR22 K=2: PPL={ar2['ppl']:.1f} KL={ar2['kl']:.3f} top1={100*ar2['top1_agree']:.1f}% | "
-                f"K=3: PPL={ar3['ppl']:.1f} d={ar3['last_rel_diff']:.3f} | lip={ar_quick['lipschitz']:.3f}"
+                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} d={ar3['last_rel_diff']:.3f} | lip={ar_quick['lipschitz']:.3f}"
             )
             print(f"[EVAL step {step}] beta={b_mean:.3f} | {summary}", flush=True)
             log_metric({
@@ -247,76 +336,94 @@ def main() -> None:
                 "ar": {str(k): v for k, v in ar_quick["ar_depths"].items()},
                 "lipschitz": ar_quick["lipschitz"],
             })
+            maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl")
 
         if step % args.save_every == 0 or step == args.steps:
-            latest = out_dir / "latest.pt"
-            payload = {
+            deq_bf16 = _cast_state_bf16(wrapper.state_dict_deq())
+            weights_payload = {
                 "step": step,
                 "model": args.model,
                 "args": vars(args),
-                "deq": wrapper.state_dict_deq(),
-                "opts": [o.state_dict() for o in opts],
-                "scheds": [s.state_dict() for s in scheds],
+                "deq": deq_bf16,
             }
-            torch.save(payload, latest)
-            print(f"[ckpt] saved {latest} (step {step})", flush=True)
-            maybe_push_hf(latest, args.hf_repo, f"checkpoints/step_{step:05d}.pt")
+            latest_weights = out_dir / "latest_weights.pt"
+            torch.save(weights_payload, latest_weights)
+
+            if args.mode == "lora":
+                full_payload = {
+                    **weights_payload,
+                    "opts": [o.state_dict() for o in opts],
+                    "scheds": [s.state_dict() for s in scheds],
+                }
+                latest = out_dir / "latest.pt"
+                torch.save(full_payload, latest)
+                print(f"[ckpt] saved {latest} (step {step})", flush=True)
+                maybe_push_hf(latest, args.hf_repo, f"checkpoints/step_{step:05d}.pt")
+            else:
+                print(f"[ckpt] saved {latest_weights} bf16 weights (step {step})", flush=True)
+                maybe_push_hf(latest_weights, args.hf_repo, "checkpoints/latest_weights.pt")
+                if step % args.hf_milestone_every == 0 or step == args.steps:
+                    maybe_push_hf(latest_weights, args.hf_repo, f"checkpoints/step_{step:05d}.pt")
             maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl")
 
     if not args.skip_final_eval:
         print("\n=== FINAL TRUE AR 22-LAYER SINGLE-KV EVAL ===", flush=True)
-        report = eval_ar_single_kv(wrapper, val_chunks, depths=(1, 2, 3, 4, 6))
+        with amp_ctx():
+            report = eval_ar_single_kv(wrapper, val_chunks, depths=(1, 2, 3, 4, 6))
 
-        # Auto-run AR 22-layer single-KV greedy generations at K=2, 3, 4
-        print("\n=== FINAL AR 22-LAYER SINGLE-KV SAMPLE GENERATIONS ===", flush=True)
-        eos = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
-        sample_prompts = [
-            "Explain Bayes' theorem in two short sentences.",
-            "Write a short Python function to check if a number is prime.",
-            "What does a single-byte XOR cipher do, and how do you break it in Python?",
-        ]
-        samples = {}
-        for ptxt in sample_prompts:
-            s = tok.apply_chat_template(
-                [{"role": "user", "content": ptxt}],
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=False,
-            )
-            pids = tok(s, return_tensors="pt", add_special_tokens=False).input_ids.to("cuda")
-            samples[ptxt] = {}
-            for K in (2, 3, 4):
-                gids = wrapper.ar_generate(pids, max_new_tokens=96, K=K, eos_ids=eos)
-                gtxt = tok.decode(gids, skip_special_tokens=True).replace("\n", " ")
-                samples[ptxt][f"K={K}"] = gtxt
-                print(f"  [{ptxt[:28]} | K={K}] {gtxt[:180]}", flush=True)
-        report["samples"] = samples
+            print("\n=== FINAL AR 22-LAYER SINGLE-KV SAMPLE GENERATIONS ===", flush=True)
+            eos = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
+            sample_prompts = [
+                "Explain Bayes' theorem in two short sentences.",
+                "Write a short Python function to check if a number is prime.",
+                "What does a single-byte XOR cipher do, and how do you break it in Python?",
+            ]
+            samples = {}
+            for ptxt in sample_prompts:
+                s = tok.apply_chat_template(
+                    [{"role": "user", "content": ptxt}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+                pids = tok(s, return_tensors="pt", add_special_tokens=False).input_ids.to("cuda")
+                samples[ptxt] = {}
+                for K in (2, 3, 4):
+                    gids = wrapper.ar_generate(pids, max_new_tokens=96, K=K, eos_ids=eos)
+                    gtxt = tok.decode(gids, skip_special_tokens=True).replace("\n", " ")
+                    samples[ptxt][f"K={K}"] = gtxt
+                    print(f"  [{ptxt[:28]} | K={K}] {gtxt[:180]}", flush=True)
+            report["samples"] = samples
 
         print(json.dumps(report, indent=2), flush=True)
         (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         maybe_push_hf(out_dir / "eval_report.json", args.hf_repo, "eval_report.json")
 
-        # Auto-merge LoRA into clean bf16 safetensors + deq_extras.pt and push to HF
+        # Export clean bf16 safetensors + deq_extras.pt and push to HF
         print("\n=== AUTO-MERGE & EXPORT ===", flush=True)
         merged_dir = out_dir / "merged"
         merged_dir.mkdir(parents=True, exist_ok=True)
         wrapper.merge_lora_into_base()
+        model.to(torch.bfloat16)
         model.save_pretrained(merged_dir, safe_serialization=True, max_shard_size="5GB")
         tok.save_pretrained(merged_dir)
-        torch.save(
-            {"u_proj": wrapper.u_proj.state_dict(), "beta_logit": wrapper.beta_logit.detach().cpu()},
-            merged_dir / "deq_extras.pt",
-        )
+        extras = {
+            "u_proj": wrapper.u_proj.state_dict(),
+            "init_proj": wrapper.init_proj.state_dict() if wrapper.init_proj is not None else None,
+            "beta_logit": wrapper.beta_logit.detach().cpu(),
+        }
+        torch.save(extras, merged_dir / "deq_extras.pt")
         deq_meta = {
             "base_model": args.model,
-            "deq_map": "z_{k+1} = (1 - beta) * z_k + beta * Norm(F_W(z_k; KV_shared) + U(x))",
+            "mode": args.mode,
+            "deq_map": "z_0 = x + init_proj(x); z_{k+1} = (1 - beta) * z_k + beta * Norm(F_W(z_k; KV_shared) + U(x))",
             "kv_layers": model.config.num_hidden_layers,
             "beta_mean": float(torch.sigmoid(wrapper.beta_logit).mean().item()),
             "steps": args.steps,
             "lipschitz": report.get("lipschitz"),
         }
         (merged_dir / "deq_config.json").write_text(json.dumps(deq_meta, indent=2), encoding="utf-8")
-        print(f"[merge] exported merged bf16 model + deq_extras.pt to {merged_dir}", flush=True)
+        print(f"[merge] exported clean bf16 model + deq_extras.pt to {merged_dir}", flush=True)
         if args.hf_repo and os.environ.get("HF_TOKEN"):
             try:
                 from huggingface_hub import HfApi

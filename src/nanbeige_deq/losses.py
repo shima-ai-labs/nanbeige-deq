@@ -1,4 +1,4 @@
-"""Restoring-spring basin, zero-velocity attractor, teacher KL, and contraction diagnostics."""
+"""Restoring-spring hinge basin, zero-velocity attractor, chunked exact KL, and contraction diagnostics."""
 
 from __future__ import annotations
 
@@ -15,70 +15,117 @@ from .model import DEQWrapper
 class SpringLossConfig:
     w_kl: float = 1.0
     w_hid: float = 0.2
-    w_drift: float = 0.1
+    w_drift: float = 0.08
     w_spring: float = 0.25
     spring_sigma: float = 0.20
+    spring_target_lip: float = 0.55  # Hinge target contraction ratio (<=0 uses legacy MSE)
     k_choices: tuple[int, ...] = (2, 3)
     kl_temp: float = 1.0
-    ckpt_mode: str = "loop"
+    ckpt_mode: str = "none"
+    reg_frac: float = 0.5  # Fraction of batch used for drift + spring regularizers
+    kl_chunk_tokens: int = 512  # Chunked exact KL to avoid multi-GB fp32 logit spikes
+
+
+def _chunked_kl_loss(
+    lm_head: torch.nn.Module,
+    z_student: torch.Tensor,
+    logits_teacher: torch.Tensor,
+    temp: float = 1.0,
+    chunk_tokens: int = 512,
+) -> torch.Tensor:
+    """Exact full-vocab KL(p_student || p_teacher) chunked over tokens to save GBs of VRAM."""
+    z_flat = z_student.reshape(-1, z_student.shape[-1])
+    t_flat = logits_teacher.reshape(-1, logits_teacher.shape[-1])
+    n_tok = z_flat.shape[0]
+    total_kl = z_flat.new_zeros((), dtype=torch.float32)
+
+    for s in range(0, n_tok, chunk_tokens):
+        e = min(s + chunk_tokens, n_tok)
+        lg_s = lm_head(z_flat[s:e]).float() / temp
+        lg_t = t_flat[s:e].float() / temp
+        p_t = F.softmax(lg_t, dim=-1)
+        log_p_s = F.log_softmax(lg_s, dim=-1)
+        # Sum over tokens in chunk, then normalize once by total n_tok
+        total_kl = total_kl + F.kl_div(log_p_s, p_t, reduction="sum") * (temp * temp)
+
+    return total_kl / n_tok
 
 
 def compute_spring_losses(
     wrapper: DEQWrapper,
     input_ids: torch.Tensor,
     cfg: SpringLossConfig,
+    ar_kv_prob: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """
     One training microbatch:
       1. Frozen teacher 2-loop (44-KV) logits + hidden target z_T
-      2. Teacher-anchored student equilibrium KV* (seeded from z_T + 1 refinement step;
-         eliminates untrained kv_star=None bootstrapper drift and saves 2 forward passes!)
-      3. Randomized unroll K in cfg.k_choices against exact equilibrium single-KV
-      4. Teacher KL + hidden anchor + gentle zero-drift attractor + restoring-spring basin
+      2. Equilibrium KV*:
+         - Warmup (ar_kv_prob=0): teacher-anchored z_T -> 1 student step (merged into 1 pass!)
+         - Post-warmup (prob ar_kv_prob): student's own z_{K_roll-1} rolled under kv_T
+           (matches real AR decode KV commit without unstable kv_star=None!)
+      3. Randomized unroll K in cfg.k_choices from z_0 = init_state(x)
+      4. Chunked exact teacher KL + hidden anchor + half-batch zero-drift + hinge restoring spring
     """
     bsz, seqlen = input_ids.shape
     pos = torch.arange(seqlen, device=input_ids.device).unsqueeze(0).expand(bsz, -1)
 
     z_T, logits_T = wrapper.teacher_forward(input_ids)
-    T = cfg.kl_temp
-    p_T = F.softmax(logits_T.float() / T, dim=-1)
+    K_roll = random.choice(cfg.k_choices)
 
     wrapper.toggle["student"] = True
-    with torch.no_grad():
-        x_det = wrapper.base.embed_tokens(input_ids)
-        # Seed equilibrium KV from frozen teacher z_T, then refine 1 step with the student
-        kv_star = wrapper.extract_kv_star(z_T, pos)
-        z_eq = wrapper.deq_step(z_T, x_det, pos, kv_star=kv_star, ckpt_mode="none")
-        kv_star = wrapper.extract_kv_star(z_eq, pos)
-
     x = wrapper.base.embed_tokens(input_ids)
-    K_roll = random.choice(cfg.k_choices)
-    z = x
+    with torch.no_grad():
+        # Merged 1-pass kv_T + z_eq (saves a full 22-layer forward pass vs separate extract + step!)
+        kv_T, z_eq = wrapper.extract_kv_star_and_step(z_T, x, pos)
+        if ar_kv_prob > 0.0 and random.random() < ar_kv_prob:
+            # Match real AR decode: past tokens commit KV from z_{K-1}, rolled stably under kv_T
+            z_prev = wrapper.init_state(x)
+            for _ in range(K_roll - 1):
+                z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_T, ckpt_mode="none")
+            kv_star = wrapper.extract_kv_star(z_prev, pos)
+        else:
+            kv_star = wrapper.extract_kv_star(z_eq, pos)
+
+    z = wrapper.init_state(x)
     z_k2 = None
     for k in range(K_roll):
         z = wrapper.deq_step(z, x, pos, kv_star=kv_star, ckpt_mode=cfg.ckpt_mode)
         if k == 1:
             z_k2 = z
 
-    log_pK = F.log_softmax(wrapper.model.lm_head(z).float() / T, dim=-1)
-    l_kl = F.kl_div(log_pK, p_T, reduction="batchmean") * (T * T) / seqlen
+    l_kl = _chunked_kl_loss(wrapper.model.lm_head, z, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens)
     if K_roll > 2 and z_k2 is not None:
-        log_p2 = F.log_softmax(wrapper.model.lm_head(z_k2).float() / T, dim=-1)
-        l_kl = 0.7 * l_kl + 0.3 * (F.kl_div(log_p2, p_T, reduction="batchmean") * (T * T) / seqlen)
+        l_kl2 = _chunked_kl_loss(
+            wrapper.model.lm_head, z_k2, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
+        )
+        l_kl = 0.7 * l_kl + 0.3 * l_kl2
 
     l_hid = F.mse_loss(z.float(), z_T.float())
 
+    # Slice batch for drift + spring regularizers to halve regularizer compute
+    b_reg = max(1, min(bsz, int(round(bsz * cfg.reg_frac))))
+    z_star = z[:b_reg].detach()
+    x_reg = x[:b_reg]
+    pos_reg = pos[:b_reg]
+    kv_reg = [(ks[:b_reg], vs[:b_reg]) for ks, vs in kv_star]
+
     # Zero-velocity attractor at z*
-    z_star = z.detach()
-    z_drift_next = wrapper.deq_step(z_star, x, pos, kv_star=kv_star, ckpt_mode=cfg.ckpt_mode)
+    z_drift_next = wrapper.deq_step(z_star, x_reg, pos_reg, kv_star=kv_reg, ckpt_mode=cfg.ckpt_mode)
     l_drift = F.mse_loss(z_drift_next.float(), z_star.float())
 
-    # Contractive Restoring Spring Basin around z* (from pudding-seg)
+    # Contractive Restoring Spring Basin around z* (hinge avoids over-contraction tax on KL)
     sigma = cfg.spring_sigma * z_star.float().std(dim=-1, keepdim=True).clamp(min=1e-3)
     eps = torch.randn_like(z_star.float()) * sigma
     z_pert = (z_star.float() + eps).to(z_star.dtype)
-    z_restored = wrapper.deq_step(z_pert, x, pos, kv_star=kv_star, ckpt_mode=cfg.ckpt_mode)
-    l_spring = F.mse_loss(z_restored.float(), z_star.float())
+    z_restored = wrapper.deq_step(z_pert, x_reg, pos_reg, kv_star=kv_reg, ckpt_mode=cfg.ckpt_mode)
+    eps_norm = eps.norm(dim=-1).clamp(min=1e-4)
+    res_norm = (z_restored.float() - z_star.float()).norm(dim=-1)
+    ratio = res_norm / eps_norm
+    if cfg.spring_target_lip > 0.0:
+        l_spring = F.relu(ratio - cfg.spring_target_lip).pow(2).mean()
+    else:
+        l_spring = F.mse_loss(z_restored.float(), z_star.float())
 
     total = (
         cfg.w_kl * l_kl
@@ -92,6 +139,7 @@ def compute_spring_losses(
         "hid": l_hid.item(),
         "drift": l_drift.item(),
         "spring": l_spring.item(),
+        "spring_ratio": ratio.mean().item(),
     }
     return total, metrics
 
@@ -110,10 +158,8 @@ def empirical_lipschitz(
     z_T, _ = wrapper.teacher_forward(input_ids)
     wrapper.toggle["student"] = True
     x = wrapper.base.embed_tokens(input_ids)
-    kv_star = wrapper.extract_kv_star(z_T, pos)
-    z = wrapper.deq_step(z_T, x, pos, kv_star=kv_star)
-    kv_star = wrapper.extract_kv_star(z, pos)
-    z = wrapper.deq_step(z, x, pos, kv_star=kv_star)
+    _, z = wrapper.extract_kv_star_and_step(z_T, x, pos)
+    kv_star, z = wrapper.extract_kv_star_and_step(z, x, pos)
 
     z0 = wrapper.deq_step(z, x, pos, kv_star=kv_star)
     ratios = []

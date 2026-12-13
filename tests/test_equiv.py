@@ -166,3 +166,53 @@ def test_lora_merge_exact_and_losses_backprop():
         w.merge_lora_into_base()
         after, _ = w.ar_forward(ids[:1], K=2)
     assert (before - after).abs().max().item() < 1e-5
+
+
+def test_full_ft_init_proj_merged_extract_and_hinge_spring():
+    """Verify full-FT mode, init_proj, 1-pass extract_kv_star_and_step, hinge spring, and L2-SP pairs."""
+    import copy
+
+    torch.manual_seed(2)
+    student = TinyNanbeige()
+    teacher = copy.deepcopy(student)
+    w = DEQWrapper(student, mode="full", teacher_model=teacher, use_init_proj=True)
+    nn.init.normal_(w.u_proj.weight, std=0.05)
+    nn.init.normal_(w.init_proj.weight, std=0.05)
+
+    # 1. Verify extract_kv_star_and_step matches separate extract_kv_star + deq_step bit-for-bit
+    ids = torch.randint(0, 64, (2, 10))
+    pos = torch.arange(10).unsqueeze(0).expand(2, -1)
+    x = w.base.embed_tokens(ids)
+    z_in = torch.randn(2, 10, 32)
+    with torch.no_grad():
+        kv1 = w.extract_kv_star(z_in, pos)
+        z1 = w.deq_step(z_in, x, pos, kv_star=kv1)
+        kv2, z2 = w.extract_kv_star_and_step(z_in, x, pos)
+    assert (z1 - z2).abs().max().item() < 1e-5
+    for (k1, v1), (k2, v2) in zip(kv1, kv2):
+        assert (k1 - k2).abs().max().item() < 1e-6
+        assert (v1 - v2).abs().max().item() < 1e-6
+
+    # 2. Verify full-FT backprop hits layers, norm, u_proj, init_proj, beta_logit, while embed & lm_head stay frozen
+    cfg = SpringLossConfig(ckpt_mode="none", spring_target_lip=0.55, reg_frac=0.5, kl_chunk_tokens=4)
+    loss, metrics = compute_spring_losses(w, ids, cfg, ar_kv_prob=1.0)
+    loss.backward()
+
+    assert w.base.embed_tokens.weight.grad is None
+    assert w.model.lm_head.weight.grad is None
+    assert w.u_proj.weight.grad is not None and w.u_proj.weight.grad.abs().sum() > 0
+    assert w.init_proj.weight.grad is not None and w.init_proj.weight.grad.abs().sum() > 0
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.base.layers.parameters())
+    assert metrics["spring_ratio"] >= 0.0
+
+    # 3. Verify L2-SP anchor pairs match trainable layer/norm params and state_dict round-trip
+    pairs = w.l2sp_anchor_pairs()
+    assert len(pairs) > 0
+    sd = w.state_dict_deq()
+    assert sd["mode"] == "full" and sd["init_proj"] is not None
+    w2 = DEQWrapper(copy.deepcopy(teacher), mode="full", teacher_model=teacher, use_init_proj=True)
+    w2.load_state_dict_deq(sd)
+    with torch.no_grad():
+        a1, _ = w.ar_forward(ids[:1], K=3)
+        a2, _ = w2.ar_forward(ids[:1], K=3)
+    assert (a1 - a2).abs().max().item() < 1e-5

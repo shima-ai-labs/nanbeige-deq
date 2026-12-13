@@ -14,18 +14,19 @@ with a **single 22-layer equilibrium KV cache** ($\text{KV}^*$, **88 KiB/tok —
 
 ---
 
-## Pilot Results (300 steps, ~600K tokens, Rank-32 LoRA, 1× A100-40GB, 22 min)
+## Run 3 Results (4,000 steps, 16.4M tokens, Rank-64 LoRA, Muon + OneCycle, RTX PRO 6000)
 
-Evaluated with **true sequential autoregressive 22-layer single-KV decode** (50% of stock KV) on WikiText-2 (`4×128`):
+Evaluated with **true sequential autoregressive 22-layer single-KV decode** (`88 KiB/tok`, 50% of stock KV) on WikiText-2 (`4×128`, stock 44-KV teacher PPL `175.03`):
 
-| Depth $K$ | Before (Zero-Shot Single-KV) | After 300 Steps (`AR deq_kv`) | KL vs 44-KV Teacher | Top-1 Agree | Last Rel Diff |
+| Depth $K$ | Before (Zero-Shot Single-KV) | Run 3 (`AR deq_kv`, 4k steps) | KL vs 44-KV Teacher | Top-1 Agree | Last Rel Diff |
 |:---:|---:|---:|---:|---:|---:|
-| `K=2` | PPL 17,232 *(blank)* | **PPL 101.6** | 0.78 | 54.7% | 0.666 |
-| `K=3` | PPL 15,459 *(stock sep-KV: 619,253)* | **PPL 102.9** | 0.88 | 56.1% | **0.078** |
-| `K=4` *(unseen)* | exploded | **PPL 119.5** | 1.06 | 49.6% | **0.035** |
-| `K=6` *(unseen, 132 layers)* | exploded | **PPL 180.0** | 1.45 | 43.1% | **0.020** |
+| `K=2` (44L) | PPL 17,232 *(blank)* | **PPL 130.67** | 0.795 | 57.7% | 0.588 |
+| **`K=3` (66L)** | PPL 15,459 *(stock sep-KV: 619,253)* | **PPL 134.28** | **0.728** | **62.8%** | **0.062** |
+| `K=4` *(unseen, 88L)* | exploded | **PPL 179.31** | 0.823 | 59.4% | **0.032** |
+| `K=6` *(unseen, 132L)* | exploded | **PPL 245.67** | 1.097 | 52.0% | **0.020** |
 
-- **Empirical local contraction ratio** $\|G(z^*+v) - G(z^*)\| / \|v\| = \mathbf{0.3002}$ ($< 1 \Rightarrow$ strictly contractive; $\bar\beta = 0.801$).
+- **Empirical local contraction ratio** $\|G(z^*+v) - G(z^*)\| / \|v\| = \mathbf{0.2944}$ ($< 1 \Rightarrow$ strictly contractive; $\bar\beta = 0.804$).
+- **`K=3` beats `K=2`** in KL (`0.728` vs `0.795`) and top-1 agreement (`62.8%` vs `57.7%`) with zero extra KV memory.
 
 ---
 
@@ -35,18 +36,22 @@ Evaluated with **true sequential autoregressive 22-layer single-KV decode** (50%
 pip install -e ".[dev]"
 pytest
 
-# Full resumable run starting from the loop-aware abliterated checkpoint
+# Full-FT v4 (fp32 master layers + frozen bf16 teacher + L2-SP + init_proj + hinge spring + AR-KV annealing)
 export HF_TOKEN=hf_...   # optional: periodic checkpoint backup
 python scripts/train.py \
   --model alfiwillianz/Nanbeige4.3-3B-Abliterated \
+  --mode full \
   --steps 4000 \
   --seq-len 512 \
   --batch-size 8 \
   --grad-accum 1 \
-  --rank 64 \
+  --lr 4e-5 \
+  --l2sp 0.05 \
+  --optimizer muon \
+  --scheduler onecycle \
   --ckpt-mode loop \
-  --save-every 250 \
-  --hf-repo spuun/nanbeige4.3-3b-deq-ckpts
+  --compile \
+  --hf-repo spuun/nanbeige4.3-3b-deq-v4
 
 # Resume after timeout/disconnect
 python scripts/train.py --resume checkpoints/latest.pt ...

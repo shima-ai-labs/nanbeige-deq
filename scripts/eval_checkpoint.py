@@ -23,13 +23,20 @@ def main() -> None:
     payload = torch.load(args.ckpt, map_location="cpu")
     deq_state = payload["deq"] if "deq" in payload else payload
     model_id = args.model or payload.get("model") or "alfiwillianz/Nanbeige4.3-3B-Abliterated"
+    mode = deq_state.get("mode", "lora")
     rank = int(deq_state.get("rank", 32))
+    has_init_proj = deq_state.get("init_proj") is not None
 
     tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_id, trust_remote_code=True, dtype=torch.bfloat16
     ).to("cuda")
-    wrapper = DEQWrapper(model, rank=rank)
+    teacher = (
+        AutoModelForCausalLM.from_pretrained(model_id, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
+        if mode == "full"
+        else None
+    )
+    wrapper = DEQWrapper(model, rank=rank, mode=mode, teacher_model=teacher, use_init_proj=has_init_proj)
     wrapper.load_state_dict_deq(deq_state)
 
     val_chunks = load_wikitext_eval(tok, seq_len=256, n_chunks=12)

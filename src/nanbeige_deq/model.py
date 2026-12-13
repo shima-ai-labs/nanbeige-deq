@@ -1,4 +1,4 @@
-"""Core DEQ wrapper, toggleable LoRA, exact parallel equilibrium-KV attention, and AR single-KV decode."""
+"""Core DEQ wrapper (LoRA or Full-FT), init_proj, fast parallel eq-KV attention, and AR single-KV decode."""
 
 from __future__ import annotations
 
@@ -20,6 +20,23 @@ DEFAULT_LORA_TARGETS = (
     "up_proj",
     "down_proj",
 )
+
+# Cache causal masks per (seqlen, device) to avoid reallocating every layer/loop
+_MASK_CACHE: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_eq_masks(seqlen: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (seqlen, device)
+    cached = _MASK_CACHE.get(key)
+    if cached is None:
+        eye = torch.eye(seqlen, device=device, dtype=torch.bool).view(1, 1, seqlen, seqlen)
+        upper = torch.triu(torch.ones(seqlen, seqlen, device=device, dtype=torch.bool), diagonal=1).view(
+            1, 1, seqlen, seqlen
+        )
+        idx = torch.arange(seqlen, device=device)
+        cached = (eye, upper, idx)
+        _MASK_CACHE[key] = cached
+    return cached
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -90,7 +107,7 @@ def parallel_eq_kv_attention(
     """
     Exact parallel equivalent of sequential autoregressive equilibrium-KV attention.
 
-    - If k_star is None: standard causal SDPA.
+    - If k_star is None: standard causal FlashAttention / SDPA.
     - If k_star is provided: token i attends to (k_star[j], v_star[j]) for j < i,
       and to its own current-iteration (k[i], v[i]) for j == i.
     """
@@ -105,16 +122,14 @@ def parallel_eq_kv_attention(
     vs = repeat_kv(v_star, num_key_value_groups)
     scale = head_dim ** -0.5
 
-    scores = torch.matmul(q.float(), ks.float().transpose(-2, -1)) * scale
-    idx = torch.arange(seqlen, device=q.device)
-    diag_scores = (q.float() * kr.float()).sum(dim=-1) * scale  # [B, H, L]
+    eye, upper, idx = _get_eq_masks(seqlen, q.device)
+    # Run QK^T in native dtype (bf16 Tensor Cores on GPU, fp32 on CPU tests), softmax in fp32
+    scores = torch.matmul(q, ks.transpose(-2, -1)) * scale
+    diag_scores = (q * kr).sum(dim=-1) * scale  # [B, H, L]
+    scores = torch.where(eye, diag_scores.unsqueeze(-1), scores)
+    scores = scores.masked_fill(upper, float("-inf"))
 
-    eye = torch.eye(seqlen, device=q.device, dtype=torch.bool).view(1, 1, seqlen, seqlen)
-    scores = torch.where(eye, diag_scores.unsqueeze(-1).expand_as(scores), scores)
-    upper = torch.triu(torch.ones(seqlen, seqlen, device=q.device, dtype=torch.bool), diagonal=1)
-    scores = scores.masked_fill(upper.view(1, 1, seqlen, seqlen), float("-inf"))
-
-    w = F.softmax(scores, dim=-1).to(v.dtype)
+    w = F.softmax(scores, dim=-1, dtype=torch.float32).to(v.dtype)
     w_diag = w[:, :, idx, idx]  # [B, H, L]
     w_off = w.masked_fill(eye, 0.0)
     return torch.matmul(w_off, vs) + w_diag.unsqueeze(-1) * vr
@@ -136,9 +151,13 @@ class DEQWrapper(nn.Module):
     Wraps a NanbeigeForCausalLM (or compatible Llama-like decoder) into a contractive
     O(1)-KV Deep Equilibrium block:
 
+        z_0 = x + init_proj(x)
         G_W(z, x; KV*) = (1 - beta) * z + beta * Norm(F_W(z; KV*) + U(x))
 
-    where KV* is a single 22-layer equilibrium KV cache shared across all solver depths K.
+    Supports both:
+      - mode="lora": toggleable LoRA adapters (base weights double as frozen teacher)
+      - mode="full": full-weight FT of the 22 loop layers + RMSNorms (embed_tokens & lm_head
+        stay frozen; pass a separate frozen `teacher_model` for KL distillation & L2-SP).
     """
 
     def __init__(
@@ -149,13 +168,24 @@ class DEQWrapper(nn.Module):
         beta_init_logit: float = 1.4,
         target_names: Iterable[str] = DEFAULT_LORA_TARGETS,
         attach_lora: bool = True,
+        mode: str = "lora",
+        teacher_model: Optional[nn.Module] = None,
+        use_init_proj: bool = True,
     ):
         super().__init__()
         self.model = model
         self.base = model.model
+        self.mode = mode
         fix_rope_buffers(self.model)
         self.target_names = tuple(target_names)
         self.toggle = {"student": True}
+
+        self.teacher_model = teacher_model
+        if self.teacher_model is not None:
+            fix_rope_buffers(self.teacher_model)
+            for p in self.teacher_model.parameters():
+                p.requires_grad_(False)
+            self.teacher_model.eval()
 
         for p in self.model.parameters():
             p.requires_grad_(False)
@@ -163,11 +193,17 @@ class DEQWrapper(nn.Module):
         d = model.config.hidden_size
         device = next(self.model.parameters()).device
         self.hidden_size = d
-        self.rank = rank
-        self.alpha = float(alpha if alpha is not None else rank * 2.0)
+        self.rank = rank if mode == "lora" else 0
+        self.alpha = float(alpha if alpha is not None else max(1, rank) * 2.0)
 
         self.lora_modules: dict[str, LoRALinear] = {}
-        if attach_lora and rank > 0:
+        if mode == "full":
+            # Unfreeze the 22 loop layers + final norm; keep embed_tokens & lm_head frozen
+            for p in self.base.layers.parameters():
+                p.requires_grad_(True)
+            for p in self.base.norm.parameters():
+                p.requires_grad_(True)
+        elif attach_lora and rank > 0:
             for i, layer in enumerate(self.base.layers):
                 for parent_name, parent in (("self_attn", layer.self_attn), ("mlp", layer.mlp)):
                     for name in self.target_names:
@@ -179,14 +215,54 @@ class DEQWrapper(nn.Module):
 
         self.u_proj = nn.Linear(d, d, bias=False, device=device, dtype=torch.float32)
         nn.init.zeros_(self.u_proj.weight)
+        self.init_proj: Optional[nn.Linear] = None
+        if use_init_proj:
+            self.init_proj = nn.Linear(d, d, bias=False, device=device, dtype=torch.float32)
+            nn.init.zeros_(self.init_proj.weight)
         self.beta_logit = nn.Parameter(torch.full((d,), beta_init_logit, device=device, dtype=torch.float32))
+
+        self._eq_attn_fn = parallel_eq_kv_attention
+
+    def compile_kernels(self) -> None:
+        """Compile hot attention kernel with torch.compile (safe fallback if unavailable)."""
+        try:
+            self._eq_attn_fn = torch.compile(parallel_eq_kv_attention, dynamic=True)
+            print("[compile] compiled parallel_eq_kv_attention", flush=True)
+        except Exception as e:
+            print(f"[compile] skipped ({e})", flush=True)
+
+    def init_state(self, x: torch.Tensor) -> torch.Tensor:
+        if self.init_proj is None:
+            return x
+        return x + self.init_proj(x.float()).to(x.dtype)
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         params: list[nn.Parameter] = []
-        for m in self.lora_modules.values():
-            params.extend([m.A, m.B])
-        params.extend([self.u_proj.weight, self.beta_logit])
+        if self.mode == "full":
+            params.extend(p for p in self.base.layers.parameters() if p.requires_grad)
+            params.extend(p for p in self.base.norm.parameters() if p.requires_grad)
+        else:
+            for m in self.lora_modules.values():
+                params.extend([m.A, m.B])
+        params.append(self.u_proj.weight)
+        if self.init_proj is not None:
+            params.append(self.init_proj.weight)
+        params.append(self.beta_logit)
         return params
+
+    def l2sp_anchor_pairs(self) -> list[tuple[nn.Parameter, nn.Parameter]]:
+        """Return (student_param, frozen_teacher_param) pairs for L2-SP regularization in full mode."""
+        if self.mode != "full" or self.teacher_model is None:
+            return []
+        t_base = self.teacher_model.model
+        pairs: list[tuple[nn.Parameter, nn.Parameter]] = []
+        for ps, pt in zip(self.base.layers.parameters(), t_base.layers.parameters()):
+            if ps.requires_grad:
+                pairs.append((ps, pt))
+        for ps, pt in zip(self.base.norm.parameters(), t_base.norm.parameters()):
+            if ps.requires_grad:
+                pairs.append((ps, pt))
+        return pairs
 
     def run_layer(
         self,
@@ -207,9 +283,13 @@ class DEQWrapper(nn.Module):
         cos, sin = attn.rotary_emb(v, pos)
         q, k = apply_rope(q, k, cos, sin)
 
-        out = parallel_eq_kv_attention(
-            q, k, v, k_star, v_star, attn.num_key_value_groups, attn.head_dim
-        )
+        if k_star is None:
+            kr = repeat_kv(k, attn.num_key_value_groups)
+            vr = repeat_kv(v, attn.num_key_value_groups)
+            out = F.scaled_dot_product_attention(q, kr, vr, is_causal=seqlen > 1)
+        else:
+            out = self._eq_attn_fn(q, k, v, k_star, v_star, attn.num_key_value_groups, attn.head_dim)
+
         out = out.transpose(1, 2).contiguous().view(bsz, seqlen, attn.num_heads * attn.head_dim)
         h = residual + attn.o_proj(out)
         h = h + layer.mlp(layer.post_attention_layernorm(h))
@@ -245,6 +325,14 @@ class DEQWrapper(nn.Module):
         self, z_eq: torch.Tensor, pos: torch.Tensor
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Extract exact 22-layer equilibrium (K*, V*) from z_eq."""
+        kv_star, _ = self._extract_kv_star_and_body(z_eq, pos)
+        return kv_star
+
+    @torch.no_grad()
+    def _extract_kv_star_and_body(
+        self, z_eq: torch.Tensor, pos: torch.Tensor
+    ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
+        """Single 22-layer pass returning BOTH (kv_star, F_W(z_eq; kv_star))."""
         h = z_eq
         kv_star: list[tuple[torch.Tensor, torch.Tensor]] = []
         for layer in self.base.layers:
@@ -265,7 +353,19 @@ class DEQWrapper(nn.Module):
             out = out.transpose(1, 2).contiguous().view(bsz, seqlen, attn.num_heads * attn.head_dim)
             h = residual + attn.o_proj(out)
             h = h + layer.mlp(layer.post_attention_layernorm(h))
-        return kv_star
+        return kv_star, h
+
+    @torch.no_grad()
+    def extract_kv_star_and_step(
+        self, z_in: torch.Tensor, x: torch.Tensor, pos: torch.Tensor
+    ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
+        """Extract kv_star from z_in AND compute deq_step(z_in, x, pos, kv_star) in ONE pass."""
+        kv_star, f_out = self._extract_kv_star_and_body(z_in, pos)
+        ux = self.u_proj(x.float()).to(f_out.dtype)
+        cand = self.base.norm(f_out + ux)
+        beta = torch.sigmoid(self.beta_logit).to(z_in.dtype).view(1, 1, -1)
+        z_next = (1.0 - beta) * z_in + beta * cand
+        return kv_star, z_next
 
     def deq_step(
         self,
@@ -284,6 +384,18 @@ class DEQWrapper(nn.Module):
     @torch.no_grad()
     def teacher_forward(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Frozen 2-loop stock/abliterated teacher (44-layer separate KV)."""
+        if self.teacher_model is not None:
+            t_mod = self.teacher_model
+            t_base = t_mod.model
+            pos = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
+            h = t_base.embed_tokens(input_ids)
+            for _ in range(getattr(t_mod.config, "num_loops", 2)):
+                for layer in t_base.layers:
+                    h = self.run_layer(layer, h, pos, None, None)
+                h = t_base.norm(h)
+            logits = t_mod.lm_head(h)
+            return h, logits
+
         prev = self.toggle["student"]
         self.toggle["student"] = False
         try:
@@ -313,7 +425,7 @@ class DEQWrapper(nn.Module):
         ux = self.u_proj(x.float()).to(x.dtype)
         beta = torch.sigmoid(self.beta_logit).to(x.dtype).view(1, 1, -1)
 
-        z = x
+        z = self.init_state(x)
         prev_z = None
         for loop_idx in range(K):
             commit = loop_idx == K - 1
@@ -389,24 +501,40 @@ class DEQWrapper(nn.Module):
         return gen
 
     def state_dict_deq(self) -> dict:
-        return {
+        out: dict = {
+            "mode": self.mode,
             "rank": self.rank,
             "alpha": self.alpha,
             "target_names": self.target_names,
             "u_proj": self.u_proj.state_dict(),
+            "init_proj": self.init_proj.state_dict() if self.init_proj is not None else None,
             "beta_logit": self.beta_logit.detach().cpu(),
-            "lora": {
+        }
+        if self.mode == "full":
+            out["layers"] = {k: v.detach().cpu() for k, v in self.base.layers.state_dict().items()}
+            out["norm"] = {k: v.detach().cpu() for k, v in self.base.norm.state_dict().items()}
+        else:
+            out["lora"] = {
                 k: {"A": m.A.detach().cpu(), "B": m.B.detach().cpu()}
                 for k, m in self.lora_modules.items()
-            },
-        }
+            }
+        return out
 
     def load_state_dict_deq(self, payload: dict) -> None:
         self.u_proj.load_state_dict(payload["u_proj"])
+        if self.init_proj is not None and payload.get("init_proj") is not None:
+            self.init_proj.load_state_dict(payload["init_proj"])
         self.beta_logit.data.copy_(payload["beta_logit"].to(self.beta_logit.device, self.beta_logit.dtype))
+
+        if payload.get("mode") == "full" or self.mode == "full":
+            if "layers" in payload:
+                self.base.layers.load_state_dict(payload["layers"])
+            if "norm" in payload:
+                self.base.norm.load_state_dict(payload["norm"])
+            return
+
         lora_dict = payload.get("lora", {})
         for k, m in self.lora_modules.items():
-            # Support both "L0.self_attn.q_proj" and legacy pilot "L0.q_proj" keys
             legacy_k = f"{k.split('.')[0]}.{k.split('.')[-1]}"
             src = lora_dict.get(k) or lora_dict.get(legacy_k)
             if src is None:
@@ -416,7 +544,9 @@ class DEQWrapper(nn.Module):
 
     @torch.no_grad()
     def merge_lora_into_base(self) -> None:
-        """Fold all LoRA adapters directly into base linear weights and unwrap."""
+        """Fold all LoRA adapters directly into base linear weights and unwrap (no-op in full mode)."""
+        if self.mode == "full":
+            return
         for i, layer in enumerate(self.base.layers):
             for parent_name, parent in (("self_attn", layer.self_attn), ("mlp", layer.mlp)):
                 for name in self.target_names:

@@ -24,16 +24,19 @@ def main() -> None:
     payload = torch.load(args.ckpt, map_location="cpu")
     deq_state = payload["deq"] if "deq" in payload else payload
     model_id = args.model or payload.get("model") or "alfiwillianz/Nanbeige4.3-3B-Abliterated"
+    mode = deq_state.get("mode", "lora")
     rank = int(deq_state.get("rank", 32))
+    has_init_proj = deq_state.get("init_proj") is not None
 
-    print(f"[merge] loading base {model_id} (rank={rank})...", flush=True)
+    print(f"[merge] loading base {model_id} (mode={mode}, rank={rank})...", flush=True)
     tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_id, trust_remote_code=True, dtype=torch.bfloat16
     )
-    wrapper = DEQWrapper(model, rank=rank)
+    wrapper = DEQWrapper(model, rank=rank, mode=mode, use_init_proj=has_init_proj)
     wrapper.load_state_dict_deq(deq_state)
     wrapper.merge_lora_into_base()
+    model.to(torch.bfloat16)
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -42,6 +45,7 @@ def main() -> None:
     torch.save(
         {
             "u_proj": wrapper.u_proj.state_dict(),
+            "init_proj": wrapper.init_proj.state_dict() if wrapper.init_proj is not None else None,
             "beta_logit": wrapper.beta_logit.detach().cpu(),
         },
         out / "deq_extras.pt",

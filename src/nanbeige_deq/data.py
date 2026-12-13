@@ -64,8 +64,8 @@ def build_mixed_train_chunks(
     eos = [tok.eos_token_id] if tok.eos_token_id is not None else []
     buckets: list[torch.Tensor] = []
 
-    # 1. Prose (~35%)
-    n_prose = int(target_chunks * 0.35)
+    # 1. Prose (~30%)
+    n_prose = int(target_chunks * 0.30)
     try:
         ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
         prose = _pack_ids((tok(x["text"], add_special_tokens=False).input_ids + eos for x in ds if x.get("text")), seq_len, n_prose)
@@ -76,8 +76,8 @@ def build_mixed_train_chunks(
         prose = _pack_ids((tok(x["text"], add_special_tokens=False).input_ids + eos for x in ds if x["text"].strip()), seq_len, n_prose)
     buckets.extend(prose)
 
-    # 2. Full Chat + Thinking traces (~30%, split 50/50 non-think chat + <think> reasoning)
-    n_chat = int(target_chunks * 0.30)
+    # 2. Full Chat + Thinking traces (~25%, split 50/50 non-think chat + <think> reasoning)
+    n_chat = int(target_chunks * 0.25)
     chat_chunks: list[torch.Tensor] = []
     for ds_name, cfg_name, split, mode, cap in [
         ("HuggingFaceTB/smoltalk", "all", "train", "messages", n_chat // 2),
@@ -112,8 +112,8 @@ def build_mixed_train_chunks(
             print(f"[data] skipped {ds_name}: {e}", flush=True)
     buckets.extend(chat_chunks)
 
-    # 3. Math & Code (~20%)
-    n_math = int(target_chunks * 0.20)
+    # 3. Math (~15%)
+    n_math = int(target_chunks * 0.15)
     math_chunks: list[torch.Tensor] = []
     for ds_name, cfg_name, q_key, a_key in [
         ("meta-math/MetaMathQA", None, "query", "response"),
@@ -133,10 +133,39 @@ def build_mixed_train_chunks(
 
             got = _pack_ids(_iter_qa(), seq_len, n_math - len(math_chunks))
             math_chunks.extend(got)
-            print(f"[data] math/code ({ds_name}): +{len(got)} chunks", flush=True)
+            print(f"[data] math ({ds_name}): +{len(got)} chunks", flush=True)
         except Exception as e:
             print(f"[data] skipped {ds_name}: {e}", flush=True)
     buckets.extend(math_chunks)
+
+    # 3b. Code (~15%)
+    n_code = int(target_chunks * 0.15)
+    code_chunks: list[torch.Tensor] = []
+    for ds_name, q_key, a_key in [
+        ("nickrosh/Evol-Instruct-Code-80k-v1", "instruction", "output"),
+        ("sahil2801/CodeAlpaca-20k", "instruction", "output"),
+        ("iamtarun/python_code_instructions_18k_alpaca", "instruction", "output"),
+    ]:
+        if len(code_chunks) >= n_code:
+            break
+        try:
+            ds = load_dataset(ds_name, split="train", streaming=True)
+
+            def _iter_code(d=ds, qk=q_key, ak=a_key):
+                for row in d:
+                    q, a = row.get(qk), row.get(ak)
+                    inp = row.get("input", "")
+                    if q and a:
+                        user_msg = f"{q}\n\n{inp}".strip() if inp else q
+                        msgs = [{"role": "user", "content": user_msg}, {"role": "assistant", "content": a}]
+                        yield _format_chat(tok, msgs, enable_thinking=False) + eos
+
+            got = _pack_ids(_iter_code(), seq_len, n_code - len(code_chunks))
+            code_chunks.extend(got)
+            print(f"[data] code ({ds_name}): +{len(got)} chunks", flush=True)
+        except Exception as e:
+            print(f"[data] skipped {ds_name}: {e}", flush=True)
+    buckets.extend(code_chunks)
 
     # 4. Tool-calling (~15%)
     n_tool = max(0, target_chunks - len(buckets))

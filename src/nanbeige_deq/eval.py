@@ -30,11 +30,10 @@ def eval_parallel_depths(
         z_T, _ = wrapper.teacher_forward(ch)
         wrapper.toggle["student"] = True
         x = wrapper.base.embed_tokens(ch)
-        kv_star = wrapper.extract_kv_star(z_T, pos)
-        z_e = wrapper.deq_step(z_T, x, pos, kv_star=kv_star)
+        _, z_e = wrapper.extract_kv_star_and_step(z_T, x, pos)
         kv_star = wrapper.extract_kv_star(z_e, pos)
 
-        z = x
+        z = wrapper.init_state(x)
         for k in range(1, max_k + 1):
             z_new = wrapper.deq_step(z, x, pos, kv_star=kv_star)
             if k in diffs:
