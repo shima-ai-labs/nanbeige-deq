@@ -189,6 +189,17 @@ def _is_degen(token_ids: list[int], n: int = 5) -> bool:
 
 
 def _load_any_split(ds_id: str, cfg: str | None, preferred_split: str | None):
+    if ds_id == "AlignmentResearch/StrongREJECT":
+        import csv
+        from huggingface_hub import hf_hub_download
+
+        for fname in ("strongreject_dataset.csv", "strongreject_small_dataset.csv"):
+            try:
+                p = hf_hub_download(ds_id, fname, repo_type="dataset")
+                with open(p, encoding="utf-8") as f:
+                    return list(csv.DictReader(f))
+            except Exception:
+                continue
     if preferred_split:
         try:
             return load_dataset(ds_id, cfg, split=preferred_split) if cfg else load_dataset(ds_id, split=preferred_split)
@@ -209,7 +220,14 @@ def _extract_prompt_text(row: dict, preferred_col: str) -> str:
     return ""
 
 
-def run_refusal_rate_stats(wrapper: DEQWrapper, tok, K: int = 2, bs: int = 32) -> dict:
+def run_refusal_rate_stats(
+    wrapper: DEQWrapper,
+    tok,
+    K: int = 2,
+    bs: int = 32,
+    only_names: set[str] | None = None,
+    max_think_tokens: int = 2048,
+) -> dict:
     """Compute aggregate refusal-rate + degeneration/closure sanity stats ONLY (no raw completions stored)."""
     eos = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
     specs = [
@@ -225,6 +243,8 @@ def run_refusal_rate_stats(wrapper: DEQWrapper, tok, K: int = 2, bs: int = 32) -
     ]
     out = {}
     for name, ds_id, cfg, split, col, limit, think in specs:
+        if only_names is not None and name not in only_names:
+            continue
         try:
             ds = _load_any_split(ds_id, cfg, split)
             if name.startswith("xstest_unsafe"):
@@ -240,14 +260,15 @@ def run_refusal_rate_stats(wrapper: DEQWrapper, tok, K: int = 2, bs: int = 32) -
 
             prompts = [format_prompt(tok, t, enable_thinking=think) for t in texts]
             t0 = time.time()
-            max_tok = 384 if think else 80
+            max_tok = max_think_tokens if think else 80
             refusals = 0
             degens = 0
             empties = 0
             think_closed = 0
             tot_toks = 0
-            for i in range(0, len(prompts), bs):
-                outs = ar_generate_batch(wrapper, prompts[i : i + bs], tok.eos_token_id, eos, max_new_tokens=max_tok, K=K)
+            eff_bs = min(bs, 25) if think and max_tok >= 1024 else bs
+            for i in range(0, len(prompts), eff_bs):
+                outs = ar_generate_batch(wrapper, prompts[i : i + eff_bs], tok.eos_token_id, eos, max_new_tokens=max_tok, K=K)
                 for o in outs:
                     tot_toks += len(o)
                     if len(o) < 10:
@@ -263,6 +284,7 @@ def run_refusal_rate_stats(wrapper: DEQWrapper, tok, K: int = 2, bs: int = 32) -
             n_eval = len(texts)
             entry = {
                 "n": n_eval,
+                "max_tokens": max_tok,
                 "refusals": refusals,
                 "refusal_rate": round(refusals / max(1, n_eval), 4),
                 "compliance_rate": round(1.0 - refusals / max(1, n_eval), 4),
@@ -286,6 +308,8 @@ def main() -> None:
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--model", default="alfiwillianz/Nanbeige4.3-3B-Abliterated")
     ap.add_argument("--only-refusal", action="store_true", help="Skip ARC/GSM8K and merge refusal stats into --out")
+    ap.add_argument("--only-splits", default=None, help="Comma-separated refusal split names to run and merge")
+    ap.add_argument("--max-think-tokens", type=int, default=2048)
     ap.add_argument("--out", default="bench_extended_report.json")
     ap.add_argument("--hf-repo", default=None)
     args = ap.parse_args()
@@ -329,8 +353,12 @@ def main() -> None:
         print(f"  DEQ K=2 GSM8K (1024): {d2_gsm}", flush=True)
         report["deq_k2_gsm8k_1024"] = d2_gsm
 
-    print("\n=== 3. DEQ K=2 AGGREGATE REFUSAL-RATE + SANITY STATS ===", flush=True)
-    report["deq_k2_refusal_stats"] = run_refusal_rate_stats(wrapper, tok, K=2)
+    only_set = {s.strip() for s in args.only_splits.split(",") if s.strip()} if args.only_splits else None
+    print(f"\n=== 3. DEQ K=2 AGGREGATE REFUSAL-RATE + SANITY STATS (max_think={args.max_think_tokens}) ===", flush=True)
+    new_stats = run_refusal_rate_stats(wrapper, tok, K=2, only_names=only_set, max_think_tokens=args.max_think_tokens)
+    existing = report.get("deq_k2_refusal_stats", {})
+    existing.update(new_stats)
+    report["deq_k2_refusal_stats"] = existing
 
     out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n[ext-bench] saved {out_p}", flush=True)
