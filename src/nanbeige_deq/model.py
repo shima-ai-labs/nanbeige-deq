@@ -21,23 +21,6 @@ DEFAULT_LORA_TARGETS = (
     "down_proj",
 )
 
-# Cache causal masks per (seqlen, device) to avoid reallocating every layer/loop
-_MASK_CACHE: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-
-
-def _get_eq_masks(seqlen: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    key = (seqlen, device)
-    cached = _MASK_CACHE.get(key)
-    if cached is None:
-        eye = torch.eye(seqlen, device=device, dtype=torch.bool).view(1, 1, seqlen, seqlen)
-        upper = torch.triu(torch.ones(seqlen, seqlen, device=device, dtype=torch.bool), diagonal=1).view(
-            1, 1, seqlen, seqlen
-        )
-        idx = torch.arange(seqlen, device=device)
-        cached = (eye, upper, idx)
-        _MASK_CACHE[key] = cached
-    return cached
-
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
     x1 = x[..., : x.shape[-1] // 2]
@@ -122,7 +105,10 @@ def parallel_eq_kv_attention(
     vs = repeat_kv(v_star, num_key_value_groups)
     scale = head_dim ** -0.5
 
-    eye, upper, idx = _get_eq_masks(seqlen, q.device)
+    idx = torch.arange(seqlen, device=q.device)
+    eye = (idx[:, None] == idx[None, :]).view(1, 1, seqlen, seqlen)
+    upper = (idx[:, None] < idx[None, :]).view(1, 1, seqlen, seqlen)
+
     # Run QK^T in native dtype (bf16 Tensor Cores on GPU, fp32 on CPU tests), softmax in fp32
     scores = torch.matmul(q, ks.transpose(-2, -1)) * scale
     diag_scores = (q * kr).sum(dim=-1) * scale  # [B, H, L]
