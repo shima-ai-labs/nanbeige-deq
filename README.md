@@ -1,6 +1,6 @@
 # nanbeige-deq
 
-Turning looped transformers (`Nanbeige4.3-3B` / `alfiwillianz/Nanbeige4.3-3B-Abliterated`) into **strictly contractive, $O(1)$-in-$K$ KV Deep Equilibrium (DEQ)** blocks via **Restoring-Spring Basin Distillation**.
+Turning looped transformers (`Nanbeige4.3-3B` / `alfiwillianz/Nanbeige4.3-3B-Abliterated`) into **strictly contractive, $O(1)$-KV (constant in $K$) Deep Equilibrium (DEQ)** blocks via **Restoring-Spring Basin Distillation**.
 
 ## Why?
 
