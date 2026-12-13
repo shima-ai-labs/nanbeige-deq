@@ -9,11 +9,11 @@ Stock `Nanbeige4.3-3B` runs **22 physical layers looped 2×** (`num_loops=2`, 44
 We convert it into a contractive DEQ fixed-point map:
 
 $$
-z_0 = x + \operatorname{init\_proj}(x)
+z_0 = x + \mathrm{init\_proj}(x)
 $$
 
 $$
-G_W(z, x;\, \mathrm{KV}^*) = (1 - \beta)\,z + \beta\,\operatorname{Norm}\!\big(F_W(z;\, \mathrm{KV}^*) + U x\big)
+G_W(z, x;\, \mathrm{KV}^*) = (1 - \beta)\,z + \beta\,\mathrm{Norm}\!\big(F_W(z;\, \mathrm{KV}^*) + U x\big)
 $$
 
 with a **single 22-layer equilibrium KV cache** ($\mathrm{KV}^*$, **44 KiB/tok = 5.5 GB at 128K — constant in solver depth $K$**):
