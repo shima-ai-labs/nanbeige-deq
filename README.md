@@ -8,15 +8,15 @@ Stock `Nanbeige4.3-3B` runs **22 physical layers looped 2×** (`num_loops=2`, 44
 
 We convert it into a contractive DEQ fixed-point map:
 
-$$
+```math
 z_0 = x + \mathrm{init\_proj}(x)
-$$
+```
 
-$$
-G_W(z, x;\, \mathrm{KV}^*) = (1 - \beta)\,z + \beta\,\mathrm{Norm}\!\big(F_W(z;\, \mathrm{KV}^*) + U x\big)
-$$
+```math
+G_W(z, x;\, \mathrm{KV}^{\ast}) = (1 - \beta)\,z + \beta\,\mathrm{Norm}\!\big(F_W(z;\, \mathrm{KV}^{\ast}) + U x\big)
+```
 
-with a **single 22-layer equilibrium KV cache** ($\mathrm{KV}^*$, **44 KiB/tok = 5.5 GB at 128K — constant in solver depth $K$**):
+with a **single 22-layer equilibrium KV cache** ($\mathrm{KV}^{\ast}$, **44 KiB/tok = 5.5 GB at 128K — constant in solver depth $K$**):
 
 | Solver Depth $K$ | Logical Layers | Stock Separate KV (128K) | DEQ Single KV (128K) | KV Savings |
 |:---:|---:|---:|---:|---:|
@@ -27,7 +27,7 @@ with a **single 22-layer equilibrium KV cache** ($\mathrm{KV}^*$, **44 KiB/tok =
 
 Key components:
 - **Exact parallel training (`strict_lower(K*, V*) + diag(K_k, V_k)`):** 1:1 equivalent to sequential autoregressive single-KV decode (`tests/test_equiv.py`), with scheduled AR-KV annealing (`p_ar`).
-- **Two-Sided Spectral Contraction Band (`l_spring`) + Zero-Velocity Attractor (`l_drift`):** constrains empirical local contraction $\lVert G(z^*+v) - G(z^*) \rVert / \lVert v \rVert$ into a target contractive band (`[0.45, 0.65]` in `v5`) in a single forward/backward pass (no IFT adjoints, no long BPTT).
+- **Two-Sided Spectral Contraction Band (`l_spring`) + Zero-Velocity Attractor (`l_drift`):** constrains empirical local contraction $\lVert G(z^{\ast}+v) - G(z^{\ast}) \rVert / \lVert v \rVert$ into a target contractive band (`[0.45, 0.65]` in `v5`) in a single forward/backward pass (no IFT adjoints, no long BPTT).
 - **L2-SP Anchor to Frozen Teacher ($W_0$):** preserves abliteration and general knowledge during full-parameter fp32-master fine-tuning.
 
 ---
