@@ -276,10 +276,23 @@ def main() -> None:
 
             mlflow.set_tracking_uri(mlflow_uri)
             mlflow.set_experiment(args.mlflow_exp)
-            mlflow.start_run(run_name=args.mlflow_run or Path(args.hf_repo).name if args.hf_repo else f"deq-{args.mode}")
+            run_name = args.mlflow_run or (Path(args.hf_repo).name if args.hf_repo else f"deq-{args.mode}")
+            try:
+                mlflow.start_run(run_name=run_name, log_system_metrics=True)
+            except TypeError:
+                mlflow.start_run(run_name=run_name)
             mlflow.log_params({k: str(v) for k, v in vars(args).items() if k not in ("mlflow_uri",)})
+            overview_md = (
+                f"### {run_name}\n"
+                f"- **Base:** `{args.model}` | **Mode:** `{args.mode}` (`L={args.seq_len}`, `bs={args.batch_size}x{args.grad_accum}`, `{args.steps}` steps)\n"
+                f"- **Optimizer:** `{args.optimizer}` (`lr={args.lr}`, `{args.scheduler}`, `l2sp={args.l2sp}`)\n"
+                f"- **DEQ:** `k_choices={args.k_choices}`, `lip_band=[{args.spring_min_lip}, {args.spring_target_lip}]`, "
+                f"`bridge_p={args.spring_bridge_prob}`, `w_drift={args.w_drift}`, `data={args.data_profile}`\n"
+                f"- **HF Repo:** `{args.hf_repo}`"
+            )
+            mlflow.set_tag("mlflow.note.content", overview_md)
             mlflow_client = mlflow
-            print(f"[mlflow] logging to {mlflow_uri} (exp={args.mlflow_exp})", flush=True)
+            print(f"[mlflow] logging to {mlflow_uri} (exp={args.mlflow_exp}, run={run_name}, system_metrics=on)", flush=True)
         except Exception as e:
             print(f"[mlflow] init failed (non-fatal): {e}", flush=True)
 
@@ -473,6 +486,17 @@ def main() -> None:
         print(json.dumps(report, indent=2), flush=True)
         (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         maybe_push_hf(out_dir / "eval_report.json", args.hf_repo, "eval_report.json", private=hf_private)
+        if mlflow_client is not None:
+            try:
+                final_flat = {"final/lipschitz": float(report.get("lipschitz", 0.0)), "final/beta_mean": float(report.get("beta_mean", 0.0))}
+                for dk, dv in report.get("ar_depths", {}).items():
+                    for mk in ("ppl", "kl", "top1_agree", "last_rel_diff"):
+                        if mk in dv:
+                            final_flat[f"final/ar_K{dk}_{mk}"] = float(dv[mk])
+                mlflow_client.log_metrics(final_flat, step=args.steps)
+                mlflow_client.log_artifact(str(out_dir / "eval_report.json"))
+            except Exception as e:
+                print(f"[mlflow] final artifact log failed (non-fatal): {e}", flush=True)
 
         # Export clean bf16 safetensors + deq_extras.pt and push to HF
         print("\n=== AUTO-MERGE & EXPORT ===", flush=True)
