@@ -21,7 +21,9 @@ class SpringLossConfig:
     w_k2_aux: float = 0.25  # Auxiliary K=2 KL weight when K_roll >= 3
     w_z12: float = 0.0  # Gentle ||z_1 - stopgrad(z_2)||^2 pull to unify K=2 & K=3 KV manifolds
     spring_sigma: float = 0.20
-    spring_target_lip: float = 0.55  # Hinge target contraction ratio (<=0 uses legacy MSE)
+    spring_target_lip: float = 0.55  # Upper hinge target contraction ratio (<=0 uses legacy MSE)
+    spring_min_lip: float = 0.0  # Lower spectral band floor (e.g. 0.45 prevents over-contraction / dead K=3)
+    spring_bridge_prob: float = 0.0  # Prob of perturbing along z_1 -> z* trajectory bridge instead of isotropic noise
     k_choices: tuple[int, ...] = (2, 3)
     kl_temp: float = 1.0
     ckpt_mode: str = "none"
@@ -143,16 +145,26 @@ def compute_spring_losses(
     z_drift_next = wrapper.deq_step(z_star, x_reg, pos_reg, kv_star=kv_reg, ckpt_mode=cfg.ckpt_mode)
     l_drift = F.mse_loss(z_drift_next.float(), z_star.float())
 
-    # Contractive Restoring Spring Basin around z* (hinge avoids over-contraction tax on KL)
-    sigma = cfg.spring_sigma * z_star.float().std(dim=-1, keepdim=True).clamp(min=1e-3)
-    eps = torch.randn_like(z_star.float()) * sigma
+    # Contractive Restoring Spring Basin around z* (optional lower floor + trajectory-bridge perturbations)
+    if (
+        cfg.spring_bridge_prob > 0.0
+        and z_k1 is not None
+        and random.random() < cfg.spring_bridge_prob
+    ):
+        t_br = torch.empty((b_reg, 1, 1), device=z_star.device, dtype=torch.float32).uniform_(0.2, 0.7)
+        eps = t_br * (z_k1[:b_reg].detach().float() - z_star.float())
+    else:
+        sigma = cfg.spring_sigma * z_star.float().std(dim=-1, keepdim=True).clamp(min=1e-3)
+        eps = torch.randn_like(z_star.float()) * sigma
     z_pert = (z_star.float() + eps).to(z_star.dtype)
     z_restored = wrapper.deq_step(z_pert, x_reg, pos_reg, kv_star=kv_reg, ckpt_mode=cfg.ckpt_mode)
     eps_norm = eps.norm(dim=-1).clamp(min=1e-4)
     res_norm = (z_restored.float() - z_star.float()).norm(dim=-1)
     ratio = res_norm / eps_norm
     if cfg.spring_target_lip > 0.0:
-        l_spring = F.relu(ratio - cfg.spring_target_lip).pow(2).mean()
+        over = F.relu(ratio - cfg.spring_target_lip)
+        under = F.relu(cfg.spring_min_lip - ratio) if cfg.spring_min_lip > 0.0 else 0.0
+        l_spring = (over + under).pow(2).mean()
     else:
         l_spring = F.mse_loss(z_restored.float(), z_star.float())
 

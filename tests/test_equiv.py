@@ -195,8 +195,8 @@ def test_full_ft_init_proj_merged_extract_and_hinge_spring():
 
     # 2. Verify full-FT backprop hits layers, norm, u_proj, init_proj, beta_logit, while embed & lm_head stay frozen
     cfg = SpringLossConfig(
-        ckpt_mode="none", spring_target_lip=0.55, reg_frac=0.5, kl_chunk_tokens=4,
-        w_k1_kl=0.15, w_k2_aux=0.25, w_z12=0.05, k_choices=(3,),
+        ckpt_mode="none", spring_target_lip=0.65, spring_min_lip=0.45, spring_bridge_prob=1.0,
+        reg_frac=0.5, kl_chunk_tokens=4, w_k1_kl=0.15, w_k2_aux=0.25, w_z12=0.05, k_choices=(3,),
     )
     loss, metrics = compute_spring_losses(w, ids, cfg, ar_kv_prob=1.0)
     loss.backward()

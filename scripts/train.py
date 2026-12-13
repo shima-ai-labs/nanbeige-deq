@@ -115,6 +115,8 @@ def main() -> None:
     ap.add_argument("--data-profile", choices=("default", "reasoning"), default="default")
     ap.add_argument("--spring-sigma", type=float, default=0.20)
     ap.add_argument("--spring-target-lip", type=float, default=0.55)
+    ap.add_argument("--spring-min-lip", type=float, default=0.0, help="Lower spectral band floor (e.g. 0.45)")
+    ap.add_argument("--spring-bridge-prob", type=float, default=0.0, help="Prob of z_1->z* bridge spring perturbation")
     ap.add_argument("--reg-frac", type=float, default=0.5)
     ap.add_argument("--ar-kv-init", type=float, default=0.0, help="Initial AR-matched student KV prob (useful for warm-start)")
     ap.add_argument("--ar-kv-start", type=float, default=0.25, help="Progress frac to start AR-matched student KV")
@@ -253,6 +255,8 @@ def main() -> None:
         w_z12=args.w_z12,
         spring_sigma=args.spring_sigma,
         spring_target_lip=args.spring_target_lip,
+        spring_min_lip=args.spring_min_lip,
+        spring_bridge_prob=args.spring_bridge_prob,
         k_choices=k_choices,
         ckpt_mode=args.ckpt_mode,
         reg_frac=args.reg_frac,
