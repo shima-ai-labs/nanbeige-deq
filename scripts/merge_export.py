@@ -37,6 +37,9 @@ def main() -> None:
     wrapper.load_state_dict_deq(deq_state)
     wrapper.merge_lora_into_base()
     model.to(torch.bfloat16)
+    for m in model.modules():
+        if hasattr(m, "_tied_weights_keys") and isinstance(m._tied_weights_keys, list):
+            m._tied_weights_keys = {}
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)

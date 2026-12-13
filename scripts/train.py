@@ -405,6 +405,9 @@ def main() -> None:
         merged_dir.mkdir(parents=True, exist_ok=True)
         wrapper.merge_lora_into_base()
         model.to(torch.bfloat16)
+        for m in model.modules():
+            if hasattr(m, "_tied_weights_keys") and isinstance(m._tied_weights_keys, list):
+                m._tied_weights_keys = {}
         model.save_pretrained(merged_dir, safe_serialization=True, max_shard_size="5GB")
         tok.save_pretrained(merged_dir)
         extras = {
