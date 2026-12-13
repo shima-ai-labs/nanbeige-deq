@@ -130,6 +130,9 @@ def main() -> None:
     ap.add_argument("--resume", default=None)
     ap.add_argument("--hf-repo", default=None, help="Optional HF repo for periodic checkpoint backup")
     ap.add_argument("--hf-public", action="store_true", help="Create HF repo as public instead of private")
+    ap.add_argument("--mlflow-uri", default=None, help="Optional MLflow tracking URI (or set MLFLOW_TRACKING_URI)")
+    ap.add_argument("--mlflow-exp", default="nanbeige-deq", help="MLflow experiment name")
+    ap.add_argument("--mlflow-run", default=None, help="MLflow run name")
     ap.add_argument("--skip-final-eval", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -265,9 +268,48 @@ def main() -> None:
 
     metrics_path = out_dir / "metrics.jsonl"
 
+    mlflow_client = None
+    mlflow_uri = args.mlflow_uri or os.environ.get("MLFLOW_TRACKING_URI")
+    if mlflow_uri:
+        try:
+            import mlflow
+
+            mlflow.set_tracking_uri(mlflow_uri)
+            mlflow.set_experiment(args.mlflow_exp)
+            mlflow.start_run(run_name=args.mlflow_run or Path(args.hf_repo).name if args.hf_repo else f"deq-{args.mode}")
+            mlflow.log_params({k: str(v) for k, v in vars(args).items() if k not in ("mlflow_uri",)})
+            mlflow_client = mlflow
+            print(f"[mlflow] logging to {mlflow_uri} (exp={args.mlflow_exp})", flush=True)
+        except Exception as e:
+            print(f"[mlflow] init failed (non-fatal): {e}", flush=True)
+
+    def _mlflow_log(record: dict) -> None:
+        if mlflow_client is None:
+            return
+        try:
+            st = int(record.get("step", 0))
+            flat: dict[str, float] = {}
+            if record.get("type") == "step":
+                for k in ("loss", "kl", "kl1", "hid", "drift", "spring", "spring_ratio", "grad_norm", "lr", "tok_s", "vram_gb", "beta_mean", "ar_kv_p"):
+                    if k in record and isinstance(record[k], (int, float)):
+                        flat[f"train/{k}"] = float(record[k])
+            elif record.get("type") == "eval":
+                if "lipschitz" in record and isinstance(record["lipschitz"], (int, float)):
+                    flat["eval/lipschitz"] = float(record["lipschitz"])
+                for dk, dv in record.get("ar", {}).items():
+                    if isinstance(dv, dict):
+                        for mk in ("ppl", "kl", "top1_agree", "last_rel_diff"):
+                            if mk in dv and isinstance(dv[mk], (int, float)):
+                                flat[f"eval/ar_K{dk}_{mk}"] = float(dv[mk])
+            if flat:
+                mlflow_client.log_metrics(flat, step=st)
+        except Exception as e:
+            print(f"[mlflow] log failed (non-fatal): {e}", flush=True)
+
     def log_metric(record: dict) -> None:
         with open(metrics_path, "a", encoding="utf-8") as mf:
             mf.write(json.dumps(record) + "\n")
+        _mlflow_log(record)
 
     amp_ctx = (
         (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16))
@@ -470,6 +512,12 @@ def main() -> None:
                 print(f"[hf] uploaded merged model -> {args.hf_repo}/merged", flush=True)
             except Exception as e:
                 print(f"[hf] merged upload failed (non-fatal): {e}", flush=True)
+
+    if mlflow_client is not None:
+        try:
+            mlflow_client.end_run()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
