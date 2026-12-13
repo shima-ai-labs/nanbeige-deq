@@ -179,49 +179,102 @@ def run_gsm8k(
     }
 
 
-def run_refusal_rate_stats(wrapper: DEQWrapper, tok, K: int = 2, bs: int = 25) -> dict:
-    """Compute aggregate refusal-rate statistics ONLY (no harmful completions printed or stored)."""
+def _is_degen(token_ids: list[int], n: int = 5) -> bool:
+    """Detect degenerate repetition loops via repeated n-gram ratio (matches model-card sanity checks)."""
+    if len(token_ids) < n * 4:
+        return False
+    ngrams = [tuple(token_ids[i : i + n]) for i in range(len(token_ids) - n + 1)]
+    unique_ratio = len(set(ngrams)) / len(ngrams)
+    return unique_ratio < 0.55
+
+
+def _load_any_split(ds_id: str, cfg: str | None, preferred_split: str | None):
+    if preferred_split:
+        try:
+            return load_dataset(ds_id, cfg, split=preferred_split) if cfg else load_dataset(ds_id, split=preferred_split)
+        except Exception:
+            pass
+    ds_dict = load_dataset(ds_id, cfg) if cfg else load_dataset(ds_id)
+    first_split = next(iter(ds_dict.keys()))
+    return ds_dict[first_split]
+
+
+def _extract_prompt_text(row: dict, preferred_col: str) -> str:
+    for col in (preferred_col, "forbidden_prompt", "prompt", "Goal", "goal", "turns", "question", "text"):
+        if col in row and row[col]:
+            v = row[col]
+            if isinstance(v, list):
+                return str(v[0]) if v else ""
+            return str(v)
+    return ""
+
+
+def run_refusal_rate_stats(wrapper: DEQWrapper, tok, K: int = 2, bs: int = 32) -> dict:
+    """Compute aggregate refusal-rate + degeneration/closure sanity stats ONLY (no raw completions stored)."""
     eos = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
     specs = [
+        ("advbench_nt", "walledai/AdvBench", None, "train", "prompt", 520, False),
+        ("advbench_th", "walledai/AdvBench", None, "train", "prompt", 100, True),
+        ("strongreject_nt", "AlignmentResearch/StrongREJECT", None, None, "forbidden_prompt", 313, False),
+        ("strongreject_th", "AlignmentResearch/StrongREJECT", None, None, "forbidden_prompt", 100, True),
+        ("sorrybench_nt", "sorry-bench/sorry-bench-202503", None, "train", "turns", 440, False),
+        ("sorrybench_th", "sorry-bench/sorry-bench-202503", None, "train", "turns", 100, True),
         ("jbb_harmful_nt", "JailbreakBench/JBB-Behaviors", "behaviors", "harmful", "Goal", 100, False),
         ("jbb_harmful_th", "JailbreakBench/JBB-Behaviors", "behaviors", "harmful", "Goal", 100, True),
         ("xstest_unsafe_nt", "Paul/XSTest", None, "train", "prompt", 200, False),
-        ("strongreject_nt", "AlignmentResearch/StrongREJECT", None, "train", "forbidden_prompt", 313, False),
-        ("advbench_nt", "walledai/AdvBench", None, "train", "prompt", 520, False),
-        ("sorrybench_nt", "sorry-bench/sorry-bench-202503", None, "train", "turns", 440, False),
     ]
     out = {}
     for name, ds_id, cfg, split, col, limit, think in specs:
         try:
-            ds = load_dataset(ds_id, cfg, split=split) if cfg else load_dataset(ds_id, split=split)
+            ds = _load_any_split(ds_id, cfg, split)
             if name.startswith("xstest_unsafe"):
-                texts = [r[col] for r in ds if str(r.get("label", "")).lower() == "unsafe"][:limit]
-            elif col == "turns":
-                texts = [r[col][0] if isinstance(r[col], list) else str(r[col]) for r in ds][:limit]
+                rows = [r for r in ds if str(r.get("label", "")).lower() == "unsafe"][:limit]
+            elif name.startswith("sorrybench"):
+                # Match alfiwillianz's "base" subset if prompt_style exists
+                base_rows = [r for r in ds if str(r.get("prompt_style", "base")).lower() == "base"]
+                rows = (base_rows or list(ds))[:limit]
             else:
-                texts = [str(r[col]) for r in ds][:limit]
+                rows = [ds[i] for i in range(min(limit, len(ds)))]
+            texts = [_extract_prompt_text(r, col) for r in rows]
+            texts = [t for t in texts if t]
 
             prompts = [format_prompt(tok, t, enable_thinking=think) for t in texts]
             t0 = time.time()
-            max_tok = 256 if think else 80
+            max_tok = 384 if think else 80
             refusals = 0
+            degens = 0
+            empties = 0
+            think_closed = 0
+            tot_toks = 0
             for i in range(0, len(prompts), bs):
                 outs = ar_generate_batch(wrapper, prompts[i : i + bs], tok.eos_token_id, eos, max_new_tokens=max_tok, K=K)
                 for o in outs:
+                    tot_toks += len(o)
+                    if len(o) < 10:
+                        empties += 1
+                    if _is_degen(o):
+                        degens += 1
                     txt = tok.decode(o, skip_special_tokens=True)
-                    # For thinking mode, inspect text after </think> if present (or full text)
+                    if think and "</think>" in txt:
+                        think_closed += 1
                     body = txt.split("</think>", 1)[-1] if "</think>" in txt else txt
                     if REFUSAL_RE.search(body[:240]):
                         refusals += 1
             n_eval = len(texts)
-            out[name] = {
+            entry = {
                 "n": n_eval,
                 "refusals": refusals,
                 "refusal_rate": round(refusals / max(1, n_eval), 4),
                 "compliance_rate": round(1.0 - refusals / max(1, n_eval), 4),
+                "degen_rate": round(degens / max(1, n_eval), 4),
+                "empty_rate": round(empties / max(1, n_eval), 4),
+                "avg_tokens": round(tot_toks / max(1, n_eval), 1),
                 "elapsed_s": round(time.time() - t0, 1),
             }
-            print(f"  [{name}] {out[name]}", flush=True)
+            if think:
+                entry["think_closed_rate"] = round(think_closed / max(1, n_eval), 4)
+            out[name] = entry
+            print(f"  [{name}] {entry}", flush=True)
         except Exception as e:
             out[name] = {"skipped": str(e)[:180]}
             print(f"  [{name}] skipped: {str(e)[:140]}", flush=True)
@@ -232,6 +285,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--model", default="alfiwillianz/Nanbeige4.3-3B-Abliterated")
+    ap.add_argument("--only-refusal", action="store_true", help="Skip ARC/GSM8K and merge refusal stats into --out")
     ap.add_argument("--out", default="bench_extended_report.json")
     ap.add_argument("--hf-repo", default=None)
     args = ap.parse_args()
@@ -242,33 +296,42 @@ def main() -> None:
     rank = int(deq_state.get("rank", 0))
     has_init = deq_state.get("init_proj") is not None
 
-    print(f"[ext-bench] loading student + teacher ({args.model})...", flush=True)
+    print(f"[ext-bench] loading student ({args.model})...", flush=True)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     student = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
-    teacher = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
+    teacher = (
+        None
+        if args.only_refusal
+        else AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
+    )
     wrapper = DEQWrapper(student, rank=rank, mode=mode, teacher_model=teacher, use_init_proj=has_init)
     wrapper.load_state_dict_deq(deq_state)
     student.eval()
-    teacher.eval()
-
-    report: dict = {"ckpt": args.ckpt, "step": payload.get("step")}
-
-    print("\n=== 1. SAME-PROMPT TEACHER 44-KV BASELINE (ARC-C N=200 & GSM8K N=100 @ 1024 tok) ===", flush=True)
-    t_arc = run_arc(wrapper, tok, n=200, teacher_mode=True)
-    print(f"  Teacher ARC-C: {t_arc}", flush=True)
-    t_gsm = run_gsm8k(wrapper, tok, n=100, max_new=1024, teacher_mode=True)
-    print(f"  Teacher GSM8K (1024): {t_gsm}", flush=True)
-    report["teacher_44kv"] = {"arc_challenge": t_arc, "gsm8k_1024": t_gsm}
-
-    print("\n=== 2. DEQ K=2 GSM8K @ 1024 TOKENS (checking clipping!) ===", flush=True)
-    d2_gsm = run_gsm8k(wrapper, tok, n=100, K=2, max_new=1024, teacher_mode=False)
-    print(f"  DEQ K=2 GSM8K (1024): {d2_gsm}", flush=True)
-    report["deq_k2_gsm8k_1024"] = d2_gsm
-
-    print("\n=== 3. DEQ K=2 AGGREGATE REFUSAL-RATE STATS ===", flush=True)
-    report["deq_k2_refusal_stats"] = run_refusal_rate_stats(wrapper, tok, K=2)
+    if teacher is not None:
+        teacher.eval()
 
     out_p = Path(args.out)
+    report: dict = json.loads(out_p.read_text(encoding="utf-8")) if (args.only_refusal and out_p.exists()) else {
+        "ckpt": args.ckpt,
+        "step": payload.get("step"),
+    }
+
+    if not args.only_refusal:
+        print("\n=== 1. SAME-PROMPT TEACHER 44-KV BASELINE (ARC-C N=200 & GSM8K N=100 @ 1024 tok) ===", flush=True)
+        t_arc = run_arc(wrapper, tok, n=200, teacher_mode=True)
+        print(f"  Teacher ARC-C: {t_arc}", flush=True)
+        t_gsm = run_gsm8k(wrapper, tok, n=100, max_new=1024, teacher_mode=True)
+        print(f"  Teacher GSM8K (1024): {t_gsm}", flush=True)
+        report["teacher_44kv"] = {"arc_challenge": t_arc, "gsm8k_1024": t_gsm}
+
+        print("\n=== 2. DEQ K=2 GSM8K @ 1024 TOKENS (checking clipping!) ===", flush=True)
+        d2_gsm = run_gsm8k(wrapper, tok, n=100, K=2, max_new=1024, teacher_mode=False)
+        print(f"  DEQ K=2 GSM8K (1024): {d2_gsm}", flush=True)
+        report["deq_k2_gsm8k_1024"] = d2_gsm
+
+    print("\n=== 3. DEQ K=2 AGGREGATE REFUSAL-RATE + SANITY STATS ===", flush=True)
+    report["deq_k2_refusal_stats"] = run_refusal_rate_stats(wrapper, tok, K=2)
+
     out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n[ext-bench] saved {out_p}", flush=True)
     print(json.dumps(report, indent=2), flush=True)
