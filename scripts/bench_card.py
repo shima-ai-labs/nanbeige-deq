@@ -406,8 +406,14 @@ def main() -> None:
 
     print(f"[bench] loading student + frozen teacher ({args.model}, mode={mode})...", flush=True)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    student = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
-    teacher = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
+    def _load(mid):
+        try:
+            return AutoModelForCausalLM.from_pretrained(mid, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
+        except TypeError:
+            return AutoModelForCausalLM.from_pretrained(mid, trust_remote_code=True, torch_dtype=torch.bfloat16).to("cuda")
+
+    student = _load(args.model)
+    teacher = _load(args.model)
     wrapper = DEQWrapper(student, rank=rank, mode=mode, teacher_model=teacher, use_init_proj=has_init)
     wrapper.load_state_dict_deq(deq_state)
     if args.kv_commit_loop is not None:
