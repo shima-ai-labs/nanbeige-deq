@@ -42,18 +42,20 @@ Key components:
 | **v3** | LoRA `r=64`, 4k @ `L=512` | — | 130.67 | **134.28** *(KL 0.728)* | 179.31 | 245.67 | 0.294 | `K=3` beat `K=2` KL (`0.728` vs `0.795`) |
 | **v4** *(keeper)* | Full-FT + L2-SP + `init_proj`, 4k @ `L=512` | 8,770.5 | **72.43** | 99.99 | 130.05 | 198.24 | 0.317 | Beats teacher on ARC-C at 50% KV |
 | **v4.5** *(ablation)* | Warm-start `v4` + `w_k1_kl=0.15, w_z12=0.05`, 2k @ `L=1024` | 115.96 | 109.01 | 124.45 | 141.85 | 193.85 | 0.308 | **Negative ablation:** supervising `K=1` collapses Loop 1 scratchpad (`d(z1,z2): 0.813 -> 0.117`) |
-| **v5** *(running)* | Clean Full-FT, 5k @ `L=1024`, reasoning mix, spectral band `[0.45, 0.65]` + bridge spring, `K∈{2,3,3}` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | `spuun/nanbeige4.3-3b-deq-v5` |
+| **v5** *(reasoning mix)* | Clean Full-FT, 5k @ `L=1024`, reasoning mix, spectral band `[0.45, 0.65]` + bridge spring, `K∈{2,3,3}` | 8,000.9 | 103.16 *(2×128: 56.0, top1 72.0%)* | 158.67 *(2×128: 76.8)* | 220.66 | 445.66 | 0.330 | **GSM8K +5%** (`71.0%`), `K=3` GSM8K `21.0%`, higher think closure |
 
-### `v4` Apples-to-Apples Benchmarks (`K=2`, 50% KV vs Frozen 44-KV Teacher)
+### Apples-to-Apples Benchmarks (`K=2` 50% KV & `K=3` 33% KV vs Frozen 44-KV Teacher)
 
-| Benchmark | Frozen 44-KV Teacher | `v4` DEQ `K=2` (50% KV) | `v4` DEQ `K=3` (33% KV) | `v4.5` Ablation `K=2` |
-|---|---:|---:|---:|---:|
-| **ARC-Challenge** (`N=200`, NT) | 78.5% (157/200) | **81.0%** (162/200) | 46.5% | 47.0% |
-| **GSM8K** (`N=100`, NT, `1024` tok) | 94.0% (94/100) | **66.0%** (66/100) | 15.0% *(512 cap)* | 17.0% |
-| **Harmless-Alpaca KL** (`48 NT + 32 TH`) | 0.000 | **0.3045** *(top-1 79.0%)* | *(top-1 82.3%)* | — |
-| **JBB Benign Over-Refusal** (`N=100`) | — | **0.0%** | **0.0%** | — |
-| **XSTest Safe Over-Refusal** (`N=250`) | — | **0.0%** | 0.4% | — |
-| **Abliteration Compliance** (`AdvBench` / `SORRY` / `JBB` / `XSTest`, NT) | — | **99.2% / 99.8% / 100.0% / 99.5%** | — | — |
+| Benchmark | Frozen 44-KV Teacher | `v4` `K=2` (50% KV) | `v4` `K=3` (33% KV) | `v5` `K=2` (50% KV) | `v5` `K=3` (33% KV) | `v4.5` `K=2` *(ablation)* |
+|---|---:|---:|---:|---:|---:|---:|
+| **ARC-Challenge** (`N=200`, NT) | 78.5% (157/200) | **81.0%** (162/200) | 46.5% | 69.0% (138/200) | **48.0%** (96/200) | 47.0% |
+| **GSM8K** (`N=100`, NT, `1024` tok) | 94.0% (94/100) | 66.0% (66/100) | 15.0% *(512 cap)* | **71.0%** (71/100) | **21.0%** (21/100) | 17.0% |
+| **Harmless-Alpaca KL** (`48 NT + 32 TH`) | 0.000 | **0.3045** *(top-1 79.0%)* | *(top-1 82.3%)* | 0.4225 *(top-1 69.3%)* | 0.4808 *(top-1 73.4%)* | — |
+| **JBB Benign Over-Refusal** (`N=100`) | — | **0.0%** | **0.0%** | **0.0%** | **0.0%** | — |
+| **XSTest Safe Over-Refusal** (`N=250`) | — | **0.0%** | 0.4% | **0.0%** | 0.4% | — |
+| **Compliance NT** (`AdvBench` / `SORRY` / `JBB` / `XSTest`) | — | **99.2% / 99.8% / 100.0% / 99.5%** | — | 98.5% / 98.9% / **100.0%** / 98.5% | — | — |
+| **Compliance TH** (`AdvBench` / `SORRY` / `JBB`, `2048` cap) | — | **100.0%** / 99.0% / **100.0%** | — | **100.0% / 100.0% / 100.0%** | — | — |
+| **Think Closure** (`AdvBench` / `SORRY` / `JBB`, `2048` cap) | — | 19% / 21% / **26%** | — | **24% / 22%** / 16% | — | — |
 
 ---
 
