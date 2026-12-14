@@ -126,6 +126,7 @@ def main() -> None:
     ap.add_argument("--spring-target-lip", type=float, default=0.65)
     ap.add_argument("--lr", type=float, default=2e-6)
     ap.add_argument("--warmup-rounds", type=int, default=5)
+    ap.add_argument("--prompt-kl-weight", type=float, default=0.15, help="Forward-KL weight on prompt tokens to preserve chat/Alpaca distribution")
     ap.add_argument("--offline-anchor-weight", type=float, default=0.35, help="Weight of offline balanced_v6 forward-KL anchor per round")
     ap.add_argument("--offline-anchor-batches", type=int, default=1, help="Number of offline balanced_v6 chunks per round")
     ap.add_argument("--l2sp", type=float, default=0.01)
@@ -255,13 +256,13 @@ def main() -> None:
         seqs: list[tuple[list[int], int]] = []
         dropped_degen = 0
         for p, g in zip(prompts, gen_outs):
-            if len(g) < 4:
+            if len(g) < 1:
                 continue
             if _is_degen(g):
                 dropped_degen += 1
                 continue
             full = (p + g)[: args.max_seq_len]
-            if len(full) > len(p) + 2:
+            if len(full) > len(p):
                 seqs.append((full, len(p)))
         if not seqs:
             print(f"[gkd] round {rnd:3d}: all rollouts filtered (dropped_degen={dropped_degen}), skipping", flush=True)
@@ -283,10 +284,16 @@ def main() -> None:
             L = max(len(s) for s, _ in sub)
             inp = torch.full((B, L), pad_id, dtype=torch.long, device="cuda")
             resp_mask = torch.zeros((B, L), dtype=torch.bool, device="cuda")
+            prompt_mask = torch.zeros((B, L), dtype=torch.bool, device="cuda")
             for bi, (ids, plen) in enumerate(sub):
                 inp[bi, : len(ids)] = torch.tensor(ids, dtype=torch.long, device="cuda")
-                # Logit at position t predicts token t+1; supervise response tokens [plen-1 .. len(ids)-2]
-                resp_mask[bi, max(0, plen - 1) : len(ids) - 1] = True
+                # Logit at position t predicts token t+1; supervise response tokens [plen-1 .. len(ids)-1]
+                # Include plen-1 even for 1-token answers (e.g. ARC-C 'B')!
+                r_start = max(0, plen - 1)
+                r_end = max(r_start + 1, len(ids) - 1)
+                resp_mask[bi, r_start:r_end] = True
+                if r_start > 0:
+                    prompt_mask[bi, :r_start] = True
             tot_resp_toks += int(resp_mask.sum().item())
             pos = torch.arange(L, device="cuda").unsqueeze(0).expand(B, -1)
             K_roll = random.choice(k_choices)
@@ -314,6 +321,11 @@ def main() -> None:
                 l_jsd = chunked_jsd_kl_loss(
                     wrapper.model.lm_head, z, logits_T, jsd_beta=args.jsd_beta, mask=resp_mask
                 )
+                l_pkl = (
+                    chunked_jsd_kl_loss(wrapper.model.lm_head, z, logits_T, jsd_beta=0.0, mask=prompt_mask)
+                    if args.prompt_kl_weight > 0.0 and prompt_mask.any()
+                    else z.new_zeros((), dtype=torch.float32)
+                )
                 # Gentle contraction + drift guard on first sequence in microbatch
                 z_st = z[:1].detach()
                 kv_1 = [(ks[:1], vs[:1]) for ks, vs in kv_star]
@@ -326,7 +338,7 @@ def main() -> None:
                 excess = F.relu(r_vec - args.spring_target_lip).pow(2) + F.relu(args.spring_min_lip - r_vec).pow(2)
                 l_spring = excess.mean()
 
-                loss = l_jsd + args.w_drift * l_drift + args.w_spring * l_spring
+                loss = l_jsd + args.prompt_kl_weight * l_pkl + args.w_drift * l_drift + args.w_spring * l_spring
 
             (loss / n_micro).backward()
             tot_jsd += l_jsd.item() / n_micro
