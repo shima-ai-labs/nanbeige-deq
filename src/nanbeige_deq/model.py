@@ -157,11 +157,13 @@ class DEQWrapper(nn.Module):
         mode: str = "lora",
         teacher_model: Optional[nn.Module] = None,
         use_init_proj: bool = True,
+        kv_commit_loop: int = -1,
     ):
         super().__init__()
         self.model = model
         self.base = model.model
         self.mode = mode
+        self.kv_commit_loop = int(kv_commit_loop)
         fix_rope_buffers(self.model)
         self.target_names = tuple(target_names)
         self.toggle = {"student": True}
@@ -394,6 +396,15 @@ class DEQWrapper(nn.Module):
             self.toggle["student"] = prev
         return h, logits
 
+    def resolve_commit_loop(self, K: int) -> int:
+        """Loop index (0-based) whose input KV is committed to the 22-layer O(1) cache.
+        - kv_commit_loop < 0: legacy final-pass commit (loop_idx == K - 1).
+        - kv_commit_loop == 1: locked pass-2 commit (KV(z_1)) for all K >= 2; loops >= 2 are read-only refinement.
+        """
+        if self.kv_commit_loop < 0:
+            return K - 1
+        return min(self.kv_commit_loop, K - 1)
+
     @torch.no_grad()
     def ar_step_token(
         self,
@@ -413,8 +424,11 @@ class DEQWrapper(nn.Module):
 
         z = self.init_state(x)
         prev_z = None
+        commit_idx = self.resolve_commit_loop(K)
+        # Snapshot past tokens' KV (0..t-1) so post-commit refinement loops never duplicate token t!
+        past_kv = dict(kv_cache)
         for loop_idx in range(K):
-            commit = loop_idx == K - 1
+            commit = loop_idx == commit_idx
             h = z
             for l_idx, layer in enumerate(self.base.layers):
                 residual = h
@@ -425,8 +439,8 @@ class DEQWrapper(nn.Module):
                 v = attn.v_proj(hn).view(bsz, 1, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
                 cos, sin = attn.rotary_emb(v, pos)
                 q, k = apply_rope(q, k, cos, sin)
-                if l_idx in kv_cache:
-                    pk, pv = kv_cache[l_idx]
+                if l_idx in past_kv:
+                    pk, pv = past_kv[l_idx]
                     ka = torch.cat([pk, k], dim=-2)
                     va = torch.cat([pv, v], dim=-2)
                 else:
@@ -492,6 +506,7 @@ class DEQWrapper(nn.Module):
             "rank": self.rank,
             "alpha": self.alpha,
             "target_names": self.target_names,
+            "kv_commit_loop": self.kv_commit_loop,
             "u_proj": self.u_proj.state_dict(),
             "init_proj": self.init_proj.state_dict() if self.init_proj is not None else None,
             "beta_logit": self.beta_logit.detach().cpu(),
@@ -506,7 +521,9 @@ class DEQWrapper(nn.Module):
             }
         return out
 
-    def load_state_dict_deq(self, payload: dict) -> None:
+    def load_state_dict_deq(self, payload: dict, restore_kv_commit: bool = True) -> None:
+        if restore_kv_commit and "kv_commit_loop" in payload:
+            self.kv_commit_loop = int(payload["kv_commit_loop"])
         self.u_proj.load_state_dict(payload["u_proj"])
         if self.init_proj is not None and payload.get("init_proj") is not None:
             self.init_proj.load_state_dict(payload["init_proj"])

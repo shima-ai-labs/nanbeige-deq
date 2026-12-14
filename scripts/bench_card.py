@@ -47,8 +47,10 @@ def ar_step_token_batch(
     attn_mask_4d = attn_mask[:, None, None, :]  # [B, 1, 1, cur_len]
 
     z = wrapper.init_state(x)
+    commit_idx = wrapper.resolve_commit_loop(K)
+    past_kv = dict(kv_cache)
     for loop_idx in range(K):
-        commit = loop_idx == K - 1
+        commit = loop_idx == commit_idx
         h = z
         for l_idx, layer in enumerate(wrapper.base.layers):
             residual = h
@@ -59,8 +61,8 @@ def ar_step_token_batch(
             v = attn.v_proj(hn).view(bsz, 1, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
             cos, sin = attn.rotary_emb(v, pos_t)
             q, k = apply_rope(q, k, cos, sin)
-            if l_idx in kv_cache:
-                pk, pv = kv_cache[l_idx]
+            if l_idx in past_kv:
+                pk, pv = past_kv[l_idx]
                 ka = torch.cat([pk, k], dim=-2)
                 va = torch.cat([pv, v], dim=-2)
             else:
@@ -389,6 +391,7 @@ def main() -> None:
     ap.add_argument("--ckpt", required=True, help="Path to latest_weights.pt / step_04000.pt")
     ap.add_argument("--model", default="alfiwillianz/Nanbeige4.3-3B-Abliterated")
     ap.add_argument("--depths", default="2,3", help="Comma-separated DEQ K depths to evaluate")
+    ap.add_argument("--kv-commit-loop", type=int, default=None, help="Optional override for kv_commit_loop (e.g. 1)")
     ap.add_argument("--eval-teacher", action="store_true", help="Also run teacher sanity baseline on ARC-C & GSM8K")
     ap.add_argument("--out", default="bench_card_report.json")
     ap.add_argument("--hf-repo", default=None)
@@ -407,6 +410,9 @@ def main() -> None:
     teacher = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
     wrapper = DEQWrapper(student, rank=rank, mode=mode, teacher_model=teacher, use_init_proj=has_init)
     wrapper.load_state_dict_deq(deq_state)
+    if args.kv_commit_loop is not None:
+        wrapper.kv_commit_loop = int(args.kv_commit_loop)
+    print(f"[bench] kv_commit_loop={wrapper.kv_commit_loop}", flush=True)
     student.eval()
     teacher.eval()
 

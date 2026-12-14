@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 
-from nanbeige_deq.losses import SpringLossConfig, compute_spring_losses, empirical_lipschitz
+from nanbeige_deq.losses import SpringLossConfig, chunked_jsd_kl_loss, compute_spring_losses, empirical_lipschitz
 from nanbeige_deq.model import DEQWrapper
 
 
@@ -220,3 +220,94 @@ def test_full_ft_init_proj_merged_extract_and_hinge_spring():
         a1, _ = w.ar_forward(ids[:1], K=3)
         a2, _ = w2.ar_forward(ids[:1], K=3)
     assert (a1 - a2).abs().max().item() < 1e-5
+
+
+def test_locked_kv_commit_loop_1_exact_equivalence_and_dynamic_k():
+    """
+    With kv_commit_loop=1:
+      1. Sequential AR at K=2, K=3, K=4 and per-token dynamic K∈{2,4} all commit the EXACT same KV(z_1) cache!
+      2. Parallel deq_step using strict_lower(KV(z_1)) + diag(K_k, V_k) matches sequential ar_forward(K=3,4) bit-for-bit!
+    """
+    torch.manual_seed(7)
+    m = TinyNanbeige()
+    w = DEQWrapper(m, mode="full", use_init_proj=True, kv_commit_loop=1)
+    nn.init.normal_(w.u_proj.weight, std=0.05)
+    nn.init.normal_(w.init_proj.weight, std=0.05)
+
+    ids = torch.randint(0, 64, (1, 8))
+    pos = torch.arange(8).unsqueeze(0)
+    x = w.base.embed_tokens(ids)
+
+    with torch.no_grad():
+        # Sequential AR with K=2, K=3, K=4, and dynamic K (alternating 2 and 4 per token)
+        caches = {}
+        outs = {}
+        for tag, k_seq in [("K2", [2] * 8), ("K3", [3] * 8), ("K4", [4] * 8), ("dyn", [2, 4, 2, 4, 2, 4, 2, 4])]:
+            kv_c: dict = {}
+            zs = []
+            for t, kt in enumerate(k_seq):
+                zt, _ = w.ar_step_token(ids[:, t : t + 1], t, kv_c, K=kt)
+                zs.append(zt)
+            caches[tag] = kv_c
+            outs[tag] = torch.cat(zs, dim=1)
+
+        # 1. Every single KV cache across K=2, K=3, K=4, and dynamic K must match to machine precision!
+        for tag in ("K3", "K4", "dyn"):
+            for l_idx in caches["K2"]:
+                k_ref, v_ref = caches["K2"][l_idx]
+                k_cur, v_cur = caches[tag][l_idx]
+                assert (k_ref - k_cur).abs().max().item() < 1e-6, f"{tag} K mismatch at layer {l_idx}"
+                assert (v_ref - v_cur).abs().max().item() < 1e-6, f"{tag} V mismatch at layer {l_idx}"
+
+        # Dynamic K output must match K=2 on even positions and K=4 on odd positions!
+        assert (outs["dyn"][:, 0::2] - outs["K2"][:, 0::2]).abs().max().item() < 1e-6
+        assert (outs["dyn"][:, 1::2] - outs["K4"][:, 1::2]).abs().max().item() < 1e-6
+
+        # 2. Parallel unroll under kv_star = caches["K2"] (i.e. exact KV(z_1)) matches sequential AR for K=2,3,4!
+        kv_star = [caches["K2"][l] for l in range(len(w.base.layers))]
+        z = w.init_state(x)
+        for k in range(1, 5):
+            z = w.deq_step(z, x, pos, kv_star=kv_star)
+            if k in (2, 3, 4):
+                diff = (z - outs[f"K{k}"]).abs().max().item()
+                assert diff < 1e-5, f"Parallel vs sequential AR mismatch at K={k}: {diff}"
+
+
+def test_kv_commit_loop_roundtrip_and_chunked_jsd():
+    """Verify kv_commit_loop checkpoint round-trip, override, and forward/JSD/reverse KL with response masks."""
+    import copy
+
+    torch.manual_seed(9)
+    s = TinyNanbeige()
+    t = copy.deepcopy(s)
+    w = DEQWrapper(s, mode="full", teacher_model=t, use_init_proj=True, kv_commit_loop=1)
+    sd = w.state_dict_deq()
+    assert sd["kv_commit_loop"] == 1
+
+    w_auto = DEQWrapper(copy.deepcopy(t), mode="full", teacher_model=t, use_init_proj=True, kv_commit_loop=-1)
+    w_auto.load_state_dict_deq(sd, restore_kv_commit=True)
+    assert w_auto.kv_commit_loop == 1
+
+    w_ovr = DEQWrapper(copy.deepcopy(t), mode="full", teacher_model=t, use_init_proj=True, kv_commit_loop=-1)
+    w_ovr.load_state_dict_deq(sd, restore_kv_commit=False)
+    assert w_ovr.kv_commit_loop == -1
+
+    # Verify compute_spring_losses with kv_commit_loop=1 and ar_kv_refine_steps=1 runs cleanly
+    ids = torch.randint(0, 64, (2, 8))
+    cfg = SpringLossConfig(ckpt_mode="none", k_choices=(3,), ar_kv_refine_steps=1, kl_chunk_tokens=4)
+    loss, m = compute_spring_losses(w, ids, cfg, ar_kv_prob=1.0)
+    loss.backward()
+    assert loss.item() > 0.0 and m["kl"] >= 0.0
+
+    # Verify chunked_jsd_kl_loss across forward (0.0), symmetric JSD (0.5), reverse (1.0), and masked tokens
+    z_s = torch.randn(2, 8, 32, requires_grad=True)
+    lg_t = torch.randn(2, 8, 64)
+    mask = torch.zeros(2, 8, dtype=torch.bool)
+    mask[:, 4:] = True
+    for beta in (0.0, 0.5, 1.0):
+        l_val = chunked_jsd_kl_loss(w.model.lm_head, z_s, lg_t, chunk_tokens=3, jsd_beta=beta, mask=mask)
+        assert l_val.item() >= 0.0
+        l_val.backward()
+        assert z_s.grad is not None and z_s.grad[:, :4].abs().sum().item() == 0.0
+        assert z_s.grad[:, 4:].abs().sum().item() > 0.0
+        z_s.grad = None

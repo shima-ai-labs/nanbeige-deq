@@ -52,9 +52,11 @@ def build_mixed_train_chunks(
 ) -> list[torch.Tensor]:
     """
     Build packed training chunks across prose, chat+<think>, math, code, and tools.
-    - profile="default":   30% prose, 25% chat/think, 15% math, 15% code, 15% tools
-    - profile="reasoning": 20% prose, 30% think/chat (20% OpenThoughts + 10% SmolTalk),
-                           25% math (15% MetaMathQA + 10% GSM8K train), 15% code, 10% tools
+    - profile="default":     30% prose, 25% chat/think, 15% math, 15% code, 15% tools
+    - profile="reasoning":   20% prose, 30% think/chat (20% OpenThoughts + 10% SmolTalk),
+                             25% math (15% MetaMathQA + 10% GSM8K train), 15% code, 10% tools
+    - profile="balanced_v6": 35% prose, 30% chat/think (15% SmolTalk + 15% OpenThoughts),
+                             20% math (8% GSM8K train + 12% MetaMathQA), 10% code, 5% tools
     All completions include FULL assistant turns (never dangling </think> prompts).
     """
     from datasets import load_dataset
@@ -66,6 +68,8 @@ def build_mixed_train_chunks(
 
     if profile == "reasoning":
         p_prose, p_chat, p_math, p_code = 0.20, 0.30, 0.25, 0.15
+    elif profile == "balanced_v6":
+        p_prose, p_chat, p_math, p_code = 0.35, 0.30, 0.20, 0.10
     else:
         p_prose, p_chat, p_math, p_code = 0.30, 0.25, 0.15, 0.15
 
@@ -127,7 +131,7 @@ def build_mixed_train_chunks(
             ("openai/gsm8k", "main", "question", "answer", int(n_math * 0.40)),
             ("meta-math/MetaMathQA", None, "query", "response", n_math),
         ]
-        if profile == "reasoning"
+        if profile in ("reasoning", "balanced_v6")
         else [
             ("meta-math/MetaMathQA", None, "query", "response", n_math),
             ("openai/gsm8k", "main", "question", "answer", n_math),

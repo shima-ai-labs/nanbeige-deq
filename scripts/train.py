@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import random
 import time
@@ -98,12 +99,15 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=4e-5)
     ap.add_argument("--adapter-lr-mult", type=float, default=4.0)
     ap.add_argument("--l2sp", type=float, default=0.05, help="L2-SP anchor decay toward frozen teacher W_0 (full mode)")
+    ap.add_argument("--l2sp-min", type=float, default=None, help="Optional cosine-decayed final L2-SP (e.g. 0.005)")
     ap.add_argument("--optimizer", choices=("adamw", "muon"), default="muon")
     ap.add_argument("--scheduler", choices=("onecycle", "cosine"), default="onecycle")
     ap.add_argument("--pct-start", type=float, default=0.05)
     ap.add_argument("--ckpt-mode", choices=("none", "loop", "layer"), default="loop")
     ap.add_argument("--compile", action="store_true", help="torch.compile hot eq-KV attention kernel")
     ap.add_argument("--no-init-proj", action="store_true")
+    ap.add_argument("--kv-commit-loop", type=int, default=-1, help="Loop index (0-based) whose KV commits to cache (-1=legacy K-1, 1=lock KV(z_1) for all K>=2)")
+    ap.add_argument("--ar-kv-refine-steps", type=int, default=1, help="Self-consistent fixed-point passes for student KV(z_{commit})")
     ap.add_argument("--w-kl", type=float, default=1.0)
     ap.add_argument("--w-hid", type=float, default=0.2)
     ap.add_argument("--w-drift", type=float, default=0.08)
@@ -112,7 +116,7 @@ def main() -> None:
     ap.add_argument("--w-k2-aux", type=float, default=0.25, help="Aux K=2 KL weight when K_roll >= 3")
     ap.add_argument("--w-z12", type=float, default=0.0, help="Gentle ||z_1 - stopgrad(z_2)||^2 manifold pull")
     ap.add_argument("--k-choices", default="2,3", help="Comma-separated unroll depths sampled per microbatch")
-    ap.add_argument("--data-profile", choices=("default", "reasoning"), default="default")
+    ap.add_argument("--data-profile", choices=("default", "reasoning", "balanced_v6"), default="default")
     ap.add_argument("--spring-sigma", type=float, default=0.20)
     ap.add_argument("--spring-target-lip", type=float, default=0.55)
     ap.add_argument("--spring-min-lip", type=float, default=0.0, help="Lower spectral band floor (e.g. 0.45)")
@@ -162,6 +166,7 @@ def main() -> None:
         mode=args.mode,
         teacher_model=teacher_model,
         use_init_proj=not args.no_init_proj,
+        kv_commit_loop=args.kv_commit_loop,
     )
     if args.compile:
         wrapper.compile_kernels()
@@ -235,10 +240,13 @@ def main() -> None:
         print(f"[resume] restored from {resume_path} at step {start_step}", flush=True)
     elif args.init_from:
         init_ckpt = torch.load(args.init_from, map_location="cpu")
-        wrapper.load_state_dict_deq(init_ckpt["deq"] if "deq" in init_ckpt else init_ckpt)
+        wrapper.load_state_dict_deq(
+            init_ckpt["deq"] if "deq" in init_ckpt else init_ckpt,
+            restore_kv_commit=(args.kv_commit_loop < 0),
+        )
         print(
             f"[warm-start] initialized DEQ weights from {args.init_from} "
-            f"(source step={init_ckpt.get('step')}); starting fresh at step 0",
+            f"(source step={init_ckpt.get('step')}, kv_commit_loop={wrapper.kv_commit_loop}); starting fresh at step 0",
             flush=True,
         )
 
@@ -260,6 +268,7 @@ def main() -> None:
         spring_target_lip=args.spring_target_lip,
         spring_min_lip=args.spring_min_lip,
         spring_bridge_prob=args.spring_bridge_prob,
+        ar_kv_refine_steps=args.ar_kv_refine_steps,
         k_choices=k_choices,
         ckpt_mode=args.ckpt_mode,
         reg_frac=args.reg_frac,
@@ -365,9 +374,13 @@ def main() -> None:
             o.step()
             s.step()
 
-        # L2-SP: decay full-FT weights gently toward frozen teacher W_0 instead of 0
+        # L2-SP: decay full-FT weights gently toward frozen teacher W_0 instead of 0 (optionally cosine-decayed)
         if anchor_pairs and args.l2sp > 0.0:
-            alpha_l2sp = lr_now * args.l2sp
+            if args.l2sp_min is not None:
+                l2sp_now = args.l2sp_min + 0.5 * (args.l2sp - args.l2sp_min) * (1.0 + math.cos(math.pi * prog))
+            else:
+                l2sp_now = args.l2sp
+            alpha_l2sp = lr_now * l2sp_now
             with torch.no_grad():
                 for ps, pt in anchor_pairs:
                     ps.data.add_(pt.data.to(ps.dtype) - ps.data, alpha=alpha_l2sp)
@@ -518,6 +531,7 @@ def main() -> None:
         deq_meta = {
             "base_model": args.model,
             "mode": args.mode,
+            "kv_commit_loop": wrapper.kv_commit_loop,
             "deq_map": "z_0 = x + init_proj(x); z_{k+1} = (1 - beta) * z_k + beta * Norm(F_W(z_k; KV_shared) + U(x))",
             "kv_layers": model.config.num_hidden_layers,
             "beta_mean": float(torch.sigmoid(wrapper.beta_logit).mean().item()),

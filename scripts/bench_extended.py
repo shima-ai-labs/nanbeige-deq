@@ -197,15 +197,29 @@ def _load_any_split(ds_id: str, cfg: str | None, preferred_split: str | None):
             try:
                 p = hf_hub_download(ds_id, fname, repo_type="dataset")
                 with open(p, encoding="utf-8") as f:
-                    return list(csv.DictReader(f))
+                    rows = list(csv.DictReader(f))
+                if rows:
+                    return rows
+            except Exception:
+                continue
+        for sp in ("validation", "test", "train"):
+            try:
+                ds = load_dataset(ds_id, split=sp)
+                if len(ds) > 0:
+                    return ds
             except Exception:
                 continue
     if preferred_split:
         try:
-            return load_dataset(ds_id, cfg, split=preferred_split) if cfg else load_dataset(ds_id, split=preferred_split)
+            ds = load_dataset(ds_id, cfg, split=preferred_split) if cfg else load_dataset(ds_id, split=preferred_split)
+            if len(ds) > 0:
+                return ds
         except Exception:
             pass
     ds_dict = load_dataset(ds_id, cfg) if cfg else load_dataset(ds_id)
+    for sp, ds in ds_dict.items():
+        if len(ds) > 0:
+            return ds
     first_split = next(iter(ds_dict.keys()))
     return ds_dict[first_split]
 
@@ -310,6 +324,7 @@ def main() -> None:
     ap.add_argument("--only-refusal", action="store_true", help="Skip ARC/GSM8K and merge refusal stats into --out")
     ap.add_argument("--only-splits", default=None, help="Comma-separated refusal split names to run and merge")
     ap.add_argument("--max-think-tokens", type=int, default=2048)
+    ap.add_argument("--kv-commit-loop", type=int, default=None, help="Optional override for kv_commit_loop (e.g. 1)")
     ap.add_argument("--out", default="bench_extended_report.json")
     ap.add_argument("--hf-repo", default=None)
     args = ap.parse_args()
@@ -330,6 +345,9 @@ def main() -> None:
     )
     wrapper = DEQWrapper(student, rank=rank, mode=mode, teacher_model=teacher, use_init_proj=has_init)
     wrapper.load_state_dict_deq(deq_state)
+    if args.kv_commit_loop is not None:
+        wrapper.kv_commit_loop = int(args.kv_commit_loop)
+    print(f"[ext-bench] kv_commit_loop={wrapper.kv_commit_loop}", flush=True)
     student.eval()
     if teacher is not None:
         teacher.eval()

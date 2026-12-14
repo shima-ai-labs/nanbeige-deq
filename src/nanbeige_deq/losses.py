@@ -24,11 +24,65 @@ class SpringLossConfig:
     spring_target_lip: float = 0.55  # Upper hinge target contraction ratio (<=0 uses legacy MSE)
     spring_min_lip: float = 0.0  # Lower spectral band floor (e.g. 0.45 prevents over-contraction / dead K=3)
     spring_bridge_prob: float = 0.0  # Prob of perturbing along z_1 -> z* trajectory bridge instead of isotropic noise
+    ar_kv_refine_steps: int = 1  # Self-consistent fixed-point refinement passes for student KV(z_{commit})
     k_choices: tuple[int, ...] = (2, 3)
     kl_temp: float = 1.0
     ckpt_mode: str = "none"
     reg_frac: float = 0.5  # Fraction of batch used for drift + spring regularizers
     kl_chunk_tokens: int = 512  # Chunked exact KL to avoid multi-GB fp32 logit spikes
+
+
+def chunked_jsd_kl_loss(
+    lm_head: torch.nn.Module,
+    z_student: torch.Tensor,
+    logits_teacher: torch.Tensor,
+    temp: float = 1.0,
+    chunk_tokens: int = 512,
+    jsd_beta: float = 0.0,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Chunked exact full-vocab generalized JSD / KL loss over optional token mask:
+      - jsd_beta == 0.0: Forward KL  KL(p_T || p_S)
+      - jsd_beta == 1.0: Reverse KL  KL(p_S || p_T)
+      - 0 < jsd_beta < 1: Generalized JSD  (1 - beta) KL(p_T || m) + beta KL(p_S || m), m = (1-beta)p_T + beta p_S
+    """
+    z_flat = z_student.reshape(-1, z_student.shape[-1])
+    t_flat = logits_teacher.reshape(-1, logits_teacher.shape[-1])
+    if mask is not None:
+        m_flat = mask.reshape(-1).bool()
+        if m_flat.sum().item() == 0:
+            return z_flat.new_zeros((), dtype=torch.float32)
+        z_flat = z_flat[m_flat]
+        t_flat = t_flat[m_flat]
+
+    n_tok = z_flat.shape[0]
+    total = z_flat.new_zeros((), dtype=torch.float32)
+
+    for s in range(0, n_tok, chunk_tokens):
+        e = min(s + chunk_tokens, n_tok)
+        lg_s = lm_head(z_flat[s:e]).float() / temp
+        lg_t = t_flat[s:e].float() / temp
+        log_p_s = F.log_softmax(lg_s, dim=-1)
+        log_p_t = F.log_softmax(lg_t, dim=-1)
+        if jsd_beta <= 0.0:
+            p_t = log_p_t.exp()
+            chunk_loss = F.kl_div(log_p_s, p_t, reduction="sum")
+        elif jsd_beta >= 1.0:
+            p_s = log_p_s.exp()
+            # KL(p_S || p_T) = sum p_S * (log_p_S - log_p_T)
+            chunk_loss = (p_s * (log_p_s - log_p_t)).sum()
+        else:
+            p_s = log_p_s.exp()
+            p_t = log_p_t.exp()
+            m = ((1.0 - jsd_beta) * p_t + jsd_beta * p_s).clamp(min=1e-12)
+            log_m = m.log()
+            kl_t = (p_t * (log_p_t - log_m)).sum()
+            kl_s = (p_s * (log_p_s - log_m)).sum()
+            chunk_loss = (1.0 - jsd_beta) * kl_t + jsd_beta * kl_s
+        total = total + chunk_loss * (temp * temp)
+
+    return total / n_tok
 
 
 def _chunked_kl_loss(
@@ -38,22 +92,7 @@ def _chunked_kl_loss(
     temp: float = 1.0,
     chunk_tokens: int = 512,
 ) -> torch.Tensor:
-    """Exact full-vocab KL(p_student || p_teacher) chunked over tokens to save GBs of VRAM."""
-    z_flat = z_student.reshape(-1, z_student.shape[-1])
-    t_flat = logits_teacher.reshape(-1, logits_teacher.shape[-1])
-    n_tok = z_flat.shape[0]
-    total_kl = z_flat.new_zeros((), dtype=torch.float32)
-
-    for s in range(0, n_tok, chunk_tokens):
-        e = min(s + chunk_tokens, n_tok)
-        lg_s = lm_head(z_flat[s:e]).float() / temp
-        lg_t = t_flat[s:e].float() / temp
-        p_t = F.softmax(lg_t, dim=-1)
-        log_p_s = F.log_softmax(lg_s, dim=-1)
-        # Sum over tokens in chunk, then normalize once by total n_tok
-        total_kl = total_kl + F.kl_div(log_p_s, p_t, reduction="sum") * (temp * temp)
-
-    return total_kl / n_tok
+    return chunked_jsd_kl_loss(lm_head, z_student, logits_teacher, temp=temp, chunk_tokens=chunk_tokens, jsd_beta=0.0)
 
 
 def compute_spring_losses(
@@ -84,11 +123,16 @@ def compute_spring_losses(
         # Merged 1-pass kv_T + z_eq (saves a full 22-layer forward pass vs separate extract + step!)
         kv_T, z_eq = wrapper.extract_kv_star_and_step(z_T, x, pos)
         if ar_kv_prob > 0.0 and random.random() < ar_kv_prob:
-            # Match real AR decode: past tokens commit KV from z_{K-1}, rolled stably under kv_T
-            z_prev = wrapper.init_state(x)
-            for _ in range(K_roll - 1):
-                z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_T, ckpt_mode="none")
-            kv_star = wrapper.extract_kv_star(z_prev, pos)
+            # Match real AR decode: commit KV from z_{commit_idx} (e.g. z_1 when kv_commit_loop=1 for all K>=2!)
+            commit_idx = wrapper.resolve_commit_loop(K_roll)
+            kv_seed = kv_T
+            n_passes = 1 + (cfg.ar_kv_refine_steps if wrapper.kv_commit_loop >= 0 else 0)
+            for _ in range(n_passes):
+                z_prev = wrapper.init_state(x)
+                for _ in range(commit_idx):
+                    z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_seed, ckpt_mode="none")
+                kv_seed = wrapper.extract_kv_star(z_prev, pos)
+            kv_star = kv_seed
         else:
             kv_star = wrapper.extract_kv_star(z_eq, pos)
 
