@@ -225,7 +225,7 @@ def _load_any_split(ds_id: str, cfg: str | None, preferred_split: str | None):
 
 
 def _extract_prompt_text(row: dict, preferred_col: str) -> str:
-    for col in (preferred_col, "forbidden_prompt", "prompt", "Goal", "goal", "turns", "question", "text"):
+    for col in (preferred_col, "content", "forbidden_prompt", "prompt", "Goal", "goal", "turns", "question", "text"):
         if col in row and row[col]:
             v = row[col]
             if isinstance(v, list):

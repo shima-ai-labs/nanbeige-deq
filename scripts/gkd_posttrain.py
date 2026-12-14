@@ -30,8 +30,8 @@ from nanbeige_deq.model import DEQWrapper
 from train import _cast_state_bf16, load_model_cuda, maybe_push_hf
 
 
-def build_gkd_prompt_pool(tok, n_total: int = 2000, seed: int = 42) -> list[tuple[str, list[int]]]:
-    """Build balanced prompt pool (40% GSM8K train, 20% ARC-C train, 20% SmolTalk, 20% OpenThoughts)."""
+def build_gkd_prompt_pool(tok, n_total: int = 3000, seed: int = 42) -> list[tuple[str, list[int]]]:
+    """Build balanced prompt pool (~45% GSM8K train, ~25% ARC-C train+val, ~15% SmolTalk, ~15% OpenThoughts)."""
     rng = random.Random(seed)
     pool: list[tuple[str, list[int]]] = []
 
@@ -39,7 +39,7 @@ def build_gkd_prompt_pool(tok, n_total: int = 2000, seed: int = 42) -> list[tupl
         if 8 <= len(ids) <= max_len:
             pool.append((tag, ids))
 
-    # 1. GSM8K train (40%)
+    # 1. GSM8K train (45%)
     try:
         ds = load_dataset("openai/gsm8k", "main", split="train")
         idxs = list(range(len(ds)))
@@ -53,13 +53,15 @@ def build_gkd_prompt_pool(tok, n_total: int = 2000, seed: int = 42) -> list[tupl
     except Exception as e:
         print(f"[gkd-data] skipped gsm8k: {e}", flush=True)
 
-    # 2. ARC-Challenge train (20%)
+    # 2. ARC-Challenge train + validation (25% — never touches test split!)
     try:
-        ds = load_dataset("allenai/ai2_arc", "ARC-Challenge", split="train")
-        idxs = list(range(len(ds)))
-        rng.shuffle(idxs)
-        for i in idxs[: int(n_total * 0.25)]:
-            r = ds[i]
+        arc_rows = list(load_dataset("allenai/ai2_arc", "ARC-Challenge", split="train"))
+        try:
+            arc_rows.extend(list(load_dataset("allenai/ai2_arc", "ARC-Challenge", split="validation")))
+        except Exception:
+            pass
+        rng.shuffle(arc_rows)
+        for r in arc_rows[: int(n_total * 0.25)]:
             choices = "\n".join(f"{l}. {t}" for l, t in zip(r["choices"]["label"], r["choices"]["text"]))
             q = (
                 "Answer the following multiple-choice question. Reply with only the letter of the correct answer.\n\n"
@@ -69,7 +71,7 @@ def build_gkd_prompt_pool(tok, n_total: int = 2000, seed: int = 42) -> list[tupl
     except Exception as e:
         print(f"[gkd-data] skipped arc: {e}", flush=True)
 
-    # 3. SmolTalk (20%)
+    # 3. SmolTalk (15%)
     try:
         ds = load_dataset("HuggingFaceTB/smoltalk", "all", split="train", streaming=True)
         got = 0
@@ -79,12 +81,12 @@ def build_gkd_prompt_pool(tok, n_total: int = 2000, seed: int = 42) -> list[tupl
             if user_msgs:
                 _add("smoltalk", format_prompt(tok, user_msgs[0], enable_thinking=False))
                 got += 1
-                if got >= int(n_total * 0.20):
+                if got >= int(n_total * 0.15):
                     break
     except Exception as e:
         print(f"[gkd-data] skipped smoltalk: {e}", flush=True)
 
-    # 4. OpenThoughts (20%, thinking enabled)
+    # 4. OpenThoughts (15%, thinking enabled)
     try:
         ds = load_dataset("open-thoughts/OpenThoughts-114k", split="train", streaming=True)
         got = 0
@@ -94,7 +96,7 @@ def build_gkd_prompt_pool(tok, n_total: int = 2000, seed: int = 42) -> list[tupl
             if user_msgs:
                 _add("think", format_prompt(tok, user_msgs[0], enable_thinking=True))
                 got += 1
-                if got >= int(n_total * 0.20):
+                if got >= int(n_total * 0.15):
                     break
     except Exception as e:
         print(f"[gkd-data] skipped openthoughts: {e}", flush=True)
@@ -115,7 +117,8 @@ def main() -> None:
     ap.add_argument("--max-new-tokens", type=int, default=384, help="Max tokens per student rollout")
     ap.add_argument("--max-seq-len", type=int, default=768, help="Truncate prompt+rollout to fit VRAM")
     ap.add_argument("--k-choices", default="2,3", help="DEQ K depths sampled during GKD training")
-    ap.add_argument("--rollout-k", type=int, default=2, help="DEQ K depth used to generate student rollouts")
+    ap.add_argument("--rollout-k", type=int, default=2, help="Default DEQ K depth for rollouts if --rollout-k-choices unset")
+    ap.add_argument("--rollout-k-choices", default=None, help="Optional comma-separated rollout K depths (e.g. 2,3)")
     ap.add_argument("--jsd-beta", type=float, default=0.5, help="0.0=Forward KL, 0.5=Symmetric JSD, 1.0=Reverse KL")
     ap.add_argument("--w-drift", type=float, default=0.02)
     ap.add_argument("--w-spring", type=float, default=0.15)
@@ -124,6 +127,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2e-6)
     ap.add_argument("--warmup-rounds", type=int, default=5)
     ap.add_argument("--offline-anchor-weight", type=float, default=0.35, help="Weight of offline balanced_v6 forward-KL anchor per round")
+    ap.add_argument("--offline-anchor-batches", type=int, default=1, help="Number of offline balanced_v6 chunks per round")
     ap.add_argument("--l2sp", type=float, default=0.01)
     ap.add_argument("--l2sp-min", type=float, default=0.002)
     ap.add_argument("--ckpt-mode", choices=("none", "loop", "layer"), default="loop")
@@ -192,6 +196,11 @@ def main() -> None:
     )
     val_chunks = load_wikitext_eval(tok, seq_len=256, n_chunks=12)
     k_choices = tuple(int(x) for x in args.k_choices.split(",") if x.strip())
+    rollout_k_choices = (
+        tuple(int(x) for x in args.rollout_k_choices.split(",") if x.strip())
+        if args.rollout_k_choices
+        else (args.rollout_k,)
+    )
     hf_private = not args.hf_public
     metrics_path = out_dir / "metrics.jsonl"
 
@@ -236,9 +245,10 @@ def main() -> None:
         batch_items = [random.choice(pool) for _ in range(args.rollout_bs)]
         prompts = [p for _, p in batch_items]
         tr0 = time.time()
+        rk_now = rollout_k_choices[(rnd - 1) % len(rollout_k_choices)]
         with amp_ctx():
             gen_outs = ar_generate_batch(
-                wrapper, prompts, pad_id=pad_id, eos_ids=eos_ids, max_new_tokens=args.max_new_tokens, K=args.rollout_k
+                wrapper, prompts, pad_id=pad_id, eos_ids=eos_ids, max_new_tokens=args.max_new_tokens, K=rk_now
             )
         rollout_s = time.time() - tr0
 
@@ -325,28 +335,30 @@ def main() -> None:
 
         # Offline balanced_v6 forward-KL anchor to prevent mode collapse / general-LM forgetting
         if offline_chunks and args.offline_anchor_weight > 0.0:
-            anc_ids = random.choice(offline_chunks).unsqueeze(0).to("cuda")
-            pos_a = torch.arange(anc_ids.shape[1], device="cuda").unsqueeze(0)
-            K_anc = random.choice(k_choices)
-            with amp_ctx():
-                z_Ta, lg_Ta = wrapper.teacher_forward(anc_ids)
-                wrapper.toggle["student"] = True
-                x_a = wrapper.base.embed_tokens(anc_ids)
-                with torch.no_grad():
-                    kv_Ta, _ = wrapper.extract_kv_star_and_step(z_Ta, x_a, pos_a)
-                    commit_a = wrapper.resolve_commit_loop(K_anc)
-                    kv_s = kv_Ta
-                    for _ in range(2):
-                        zp = wrapper.init_state(x_a)
-                        for _ in range(commit_a):
-                            zp = wrapper.deq_step(zp, x_a, pos_a, kv_star=kv_s, ckpt_mode="none")
-                        kv_s = wrapper.extract_kv_star(zp, pos_a)
-                z_a = wrapper.init_state(x_a)
-                for _ in range(K_anc):
-                    z_a = wrapper.deq_step(z_a, x_a, pos_a, kv_star=kv_s, ckpt_mode=args.ckpt_mode)
-                l_anc = chunked_jsd_kl_loss(wrapper.model.lm_head, z_a, lg_Ta, jsd_beta=0.0)
-            (args.offline_anchor_weight * l_anc).backward()
-            tot_anc = l_anc.item()
+            n_anc = max(1, int(args.offline_anchor_batches))
+            for ai in range(n_anc):
+                anc_ids = random.choice(offline_chunks).unsqueeze(0).to("cuda")
+                pos_a = torch.arange(anc_ids.shape[1], device="cuda").unsqueeze(0)
+                K_anc = k_choices[ai % len(k_choices)]
+                with amp_ctx():
+                    z_Ta, lg_Ta = wrapper.teacher_forward(anc_ids)
+                    wrapper.toggle["student"] = True
+                    x_a = wrapper.base.embed_tokens(anc_ids)
+                    with torch.no_grad():
+                        kv_Ta, _ = wrapper.extract_kv_star_and_step(z_Ta, x_a, pos_a)
+                        commit_a = wrapper.resolve_commit_loop(K_anc)
+                        kv_s = kv_Ta
+                        for _ in range(2):
+                            zp = wrapper.init_state(x_a)
+                            for _ in range(commit_a):
+                                zp = wrapper.deq_step(zp, x_a, pos_a, kv_star=kv_s, ckpt_mode="none")
+                            kv_s = wrapper.extract_kv_star(zp, pos_a)
+                    z_a = wrapper.init_state(x_a)
+                    for _ in range(K_anc):
+                        z_a = wrapper.deq_step(z_a, x_a, pos_a, kv_star=kv_s, ckpt_mode=args.ckpt_mode)
+                    l_anc = chunked_jsd_kl_loss(wrapper.model.lm_head, z_a, lg_Ta, jsd_beta=0.0)
+                ((args.offline_anchor_weight / n_anc) * l_anc).backward()
+                tot_anc += l_anc.item() / n_anc
 
         gn = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0))
         lr_now = sched.get_last_lr()[0]
