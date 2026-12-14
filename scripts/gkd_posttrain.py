@@ -22,7 +22,8 @@ from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from bench_card import ar_generate_batch, format_prompt
-from nanbeige_deq.data import load_wikitext_eval
+from bench_extended import _is_degen
+from nanbeige_deq.data import build_mixed_train_chunks, load_wikitext_eval
 from nanbeige_deq.eval import eval_ar_single_kv
 from nanbeige_deq.losses import chunked_jsd_kl_loss
 from nanbeige_deq.model import DEQWrapper
@@ -120,7 +121,9 @@ def main() -> None:
     ap.add_argument("--w-spring", type=float, default=0.15)
     ap.add_argument("--spring-min-lip", type=float, default=0.45)
     ap.add_argument("--spring-target-lip", type=float, default=0.65)
-    ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--lr", type=float, default=2e-6)
+    ap.add_argument("--warmup-rounds", type=int, default=5)
+    ap.add_argument("--offline-anchor-weight", type=float, default=0.35, help="Weight of offline balanced_v6 forward-KL anchor per round")
     ap.add_argument("--l2sp", type=float, default=0.01)
     ap.add_argument("--l2sp-min", type=float, default=0.002)
     ap.add_argument("--ckpt-mode", choices=("none", "loop", "layer"), default="loop")
@@ -170,9 +173,23 @@ def main() -> None:
     trainable = wrapper.trainable_parameters()
     anchor_pairs = wrapper.l2sp_anchor_pairs()
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.rounds, eta_min=args.lr * 0.1)
+
+    def _lr_lambda(rnd_idx: int) -> float:
+        # Linear warmup over warmup_rounds, then cosine decay to 0.1x
+        if args.warmup_rounds > 0 and rnd_idx < args.warmup_rounds:
+            return max(0.05, float(rnd_idx + 1) / float(args.warmup_rounds))
+        rem = max(1, args.rounds - args.warmup_rounds)
+        prog_c = min(1.0, float(rnd_idx - args.warmup_rounds) / float(rem))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog_c))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
 
     pool = build_gkd_prompt_pool(tok, n_total=max(1000, args.rounds * args.rollout_bs), seed=args.seed)
+    offline_chunks = (
+        build_mixed_train_chunks(tok, seq_len=512, total_tokens=1_000_000, seed=args.seed, profile="balanced_v6")
+        if args.offline_anchor_weight > 0.0
+        else []
+    )
     val_chunks = load_wikitext_eval(tok, seq_len=256, n_chunks=12)
     k_choices = tuple(int(x) for x in args.k_choices.split(",") if x.strip())
     hf_private = not args.hf_public
@@ -199,6 +216,20 @@ def main() -> None:
     amp_ctx = lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)
     t0 = time.time()
 
+    # Baseline round-0 eval so we can track best checkpoint & stop early on any regression
+    model.eval()
+    with amp_ctx():
+        ar0 = eval_ar_single_kv(wrapper, val_chunks, depths=(2, 3), seq_len=128, max_chunks=2)
+    a20, a30 = ar0["ar_depths"][2], ar0["ar_depths"][3]
+    base_avg_kl = 0.5 * (a20["kl"] + a30["kl"])
+    best_avg_kl = base_avg_kl
+    print(
+        f"  [EVAL rnd  0] AR22 K=2: PPL={a20['ppl']:.1f} KL={a20['kl']:.3f} top1={100*a20['top1_agree']:.1f}% | "
+        f"K=3: PPL={a30['ppl']:.1f} KL={a30['kl']:.3f} top1={100*a30['top1_agree']:.1f}% d={a30['last_rel_diff']:.3f} | lip={ar0['lipschitz']:.3f}",
+        flush=True,
+    )
+    torch.save({"step": 0, "deq": _cast_state_bf16(wrapper.state_dict_deq())}, out_dir / "best_weights.pt")
+
     for rnd in range(1, args.rounds + 1):
         # 1. Generate ON-POLICY student rollouts using real 22-KV AR decode
         model.eval()
@@ -212,20 +243,26 @@ def main() -> None:
         rollout_s = time.time() - tr0
 
         seqs: list[tuple[list[int], int]] = []
+        dropped_degen = 0
         for p, g in zip(prompts, gen_outs):
             if len(g) < 4:
+                continue
+            if _is_degen(g):
+                dropped_degen += 1
                 continue
             full = (p + g)[: args.max_seq_len]
             if len(full) > len(p) + 2:
                 seqs.append((full, len(p)))
         if not seqs:
+            print(f"[gkd] round {rnd:3d}: all rollouts filtered (dropped_degen={dropped_degen}), skipping", flush=True)
             continue
 
-        # 2. On-policy GKD update over student trajectories (response tokens only!)
+        # 2. On-policy GKD update over student trajectories (response tokens only!) + offline forward-KL anchor
         model.train()
         opt.zero_grad(set_to_none=True)
         n_micro = max(1, math.ceil(len(seqs) / args.train_bs))
         tot_jsd = 0.0
+        tot_anc = 0.0
         tot_dr = 0.0
         tot_sp = 0.0
         tot_resp_toks = 0
@@ -286,6 +323,31 @@ def main() -> None:
             tot_dr += l_drift.item() / n_micro
             tot_sp += l_spring.item() / n_micro
 
+        # Offline balanced_v6 forward-KL anchor to prevent mode collapse / general-LM forgetting
+        if offline_chunks and args.offline_anchor_weight > 0.0:
+            anc_ids = random.choice(offline_chunks).unsqueeze(0).to("cuda")
+            pos_a = torch.arange(anc_ids.shape[1], device="cuda").unsqueeze(0)
+            K_anc = random.choice(k_choices)
+            with amp_ctx():
+                z_Ta, lg_Ta = wrapper.teacher_forward(anc_ids)
+                wrapper.toggle["student"] = True
+                x_a = wrapper.base.embed_tokens(anc_ids)
+                with torch.no_grad():
+                    kv_Ta, _ = wrapper.extract_kv_star_and_step(z_Ta, x_a, pos_a)
+                    commit_a = wrapper.resolve_commit_loop(K_anc)
+                    kv_s = kv_Ta
+                    for _ in range(2):
+                        zp = wrapper.init_state(x_a)
+                        for _ in range(commit_a):
+                            zp = wrapper.deq_step(zp, x_a, pos_a, kv_star=kv_s, ckpt_mode="none")
+                        kv_s = wrapper.extract_kv_star(zp, pos_a)
+                z_a = wrapper.init_state(x_a)
+                for _ in range(K_anc):
+                    z_a = wrapper.deq_step(z_a, x_a, pos_a, kv_star=kv_s, ckpt_mode=args.ckpt_mode)
+                l_anc = chunked_jsd_kl_loss(wrapper.model.lm_head, z_a, lg_Ta, jsd_beta=0.0)
+            (args.offline_anchor_weight * l_anc).backward()
+            tot_anc = l_anc.item()
+
         gn = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0))
         lr_now = sched.get_last_lr()[0]
         opt.step()
@@ -302,11 +364,13 @@ def main() -> None:
             "type": "gkd_round",
             "step": rnd,
             "jsd": round(tot_jsd, 5),
+            "anc_kl": round(tot_anc, 5),
             "drift": round(tot_dr, 5),
             "spring": round(tot_sp, 5),
             "grad_norm": round(gn, 4),
             "lr": lr_now,
             "resp_tokens": tot_resp_toks,
+            "dropped_degen": dropped_degen,
             "rollout_s": round(rollout_s, 1),
             "elapsed_s": round(time.time() - t0, 1),
         }
@@ -315,14 +379,22 @@ def main() -> None:
         if mlflow_client is not None:
             try:
                 mlflow_client.log_metrics(
-                    {"gkd/jsd": tot_jsd, "gkd/drift": tot_dr, "gkd/spring": tot_sp, "gkd/grad_norm": gn, "gkd/lr": lr_now},
+                    {
+                        "gkd/jsd": tot_jsd,
+                        "gkd/anc_kl": tot_anc,
+                        "gkd/drift": tot_dr,
+                        "gkd/spring": tot_sp,
+                        "gkd/grad_norm": gn,
+                        "gkd/dropped_degen": float(dropped_degen),
+                        "gkd/lr": lr_now,
+                    },
                     step=rnd,
                 )
             except Exception:
                 pass
         print(
-            f"[gkd] round {rnd:3d}/{args.rounds} ({rec['elapsed_s']:5.0f}s, gen={rollout_s:.1f}s, resp_toks={tot_resp_toks}) | "
-            f"jsd={tot_jsd:.4f} dr={tot_dr:.4f} sp={tot_sp:.4f} gn={gn:.2f} lr={lr_now:.1e}",
+            f"[gkd] round {rnd:3d}/{args.rounds} ({rec['elapsed_s']:5.0f}s, gen={rollout_s:.1f}s, toks={tot_resp_toks}, drop={dropped_degen}) | "
+            f"jsd={tot_jsd:.4f} anc={tot_anc:.3f} dr={tot_dr:.4f} sp={tot_sp:.4f} gn={gn:.2f} lr={lr_now:.1e}",
             flush=True,
         )
 
@@ -331,9 +403,17 @@ def main() -> None:
             with amp_ctx():
                 ar_q = eval_ar_single_kv(wrapper, val_chunks, depths=(2, 3), seq_len=128, max_chunks=2)
             ar2, ar3 = ar_q["ar_depths"][2], ar_q["ar_depths"][3]
+            avg_kl = 0.5 * (ar2["kl"] + ar3["kl"])
+            is_best = avg_kl < best_avg_kl
+            if is_best:
+                best_avg_kl = avg_kl
+                b_path = out_dir / "best_weights.pt"
+                torch.save({"step": rnd, "deq": _cast_state_bf16(wrapper.state_dict_deq())}, b_path)
+                maybe_push_hf(b_path, args.hf_repo, "checkpoints/best_weights.pt", private=hf_private)
             print(
-                f"  [EVAL rnd {rnd}] AR22 K=2: PPL={ar2['ppl']:.1f} KL={ar2['kl']:.3f} top1={100*ar2['top1_agree']:.1f}% | "
-                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} top1={100*ar3['top1_agree']:.1f}% d={ar3['last_rel_diff']:.3f} | lip={ar_q['lipschitz']:.3f}",
+                f"  [EVAL rnd {rnd:2d}] AR22 K=2: PPL={ar2['ppl']:.1f} KL={ar2['kl']:.3f} top1={100*ar2['top1_agree']:.1f}% | "
+                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} top1={100*ar3['top1_agree']:.1f}% d={ar3['last_rel_diff']:.3f} | "
+                f"lip={ar_q['lipschitz']:.3f}{' [BEST]' if is_best else ''}",
                 flush=True,
             )
             if mlflow_client is not None:
@@ -352,6 +432,9 @@ def main() -> None:
                     )
                 except Exception:
                     pass
+            if avg_kl > base_avg_kl + 0.15:
+                print(f"[gkd] EARLY STOP: avg_kl={avg_kl:.3f} regressed >+0.15 above baseline {base_avg_kl:.3f}; keeping best_weights.pt!", flush=True)
+                break
 
         if rnd % args.save_every == 0 or rnd == args.rounds:
             w_path = out_dir / "latest_weights.pt"
