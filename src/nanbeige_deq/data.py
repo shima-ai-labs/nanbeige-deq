@@ -43,6 +43,92 @@ def load_wikitext_eval(tok, seq_len: int = 256, n_chunks: int = 12) -> list[torc
     return [all_ids[i : i + seq_len].unsqueeze(0) for i in range(0, seq_len * n_chunks, seq_len)]
 
 
+def _build_synthetic_arith_chunks(tok, seq_len: int, n_chunks: int, seed: int = 42) -> list[torch.Tensor]:
+    """Label-free synthetic multi-digit arithmetic prose/LaTeX chains to preserve carry circuits under 22-KV."""
+    if n_chunks <= 0:
+        return []
+    rng = random.Random(seed + 1337)
+    all_ids: list[int] = []
+    target_toks = seq_len * n_chunks + seq_len
+
+    def _gen_expr() -> str:
+        kind = rng.choice(["sum3", "sum2", "sub", "mul", "div_exact", "div_dec", "chain", "pct", "frac"])
+        if kind == "sum3":
+            a, b, c = rng.randint(12, 999), rng.randint(12, 999), rng.randint(12, 999)
+            s = a + b + c
+            return rng.choice([
+                f"Now sum the three values:\n$${a} + {b} + {c} = {s}$$\n",
+                f"Adding them together: ${a} + {b} = {a+b}$, then ${a+b} + {c} = {s}$.\n",
+                f"Total = ${a} + {b} + {c} = {s}$.\n",
+            ])
+        if kind == "sum2":
+            a, b = rng.randint(100, 4999), rng.randint(100, 4999)
+            return rng.choice([
+                f"$$\\text{{Total}} = {a} + {b} = {a+b}$$\n",
+                f"Calculate the sum: ${a} + {b} = {a+b}$.\n",
+            ])
+        if kind == "sub":
+            a = rng.randint(200, 9999)
+            b = rng.randint(15, a - 1)
+            return rng.choice([
+                f"$$\\text{{Remaining}} = {a} - {b} = {a-b}$$\n",
+                f"Subtracting: ${a} - {b} = {a-b}$.\n",
+            ])
+        if kind == "mul":
+            a = rng.randint(11, 999)
+            b = rng.randint(2, 99)
+            return rng.choice([
+                f"$$\\text{{Product}} = {a} \\times {b} = {a*b}$$\n",
+                f"Multiply: ${a} \\times {b} = {a*b}$.\n",
+                f"Check: ${a} * {b} = {a*b}$.\n",
+            ])
+        if kind == "div_exact":
+            b = rng.randint(2, 45)
+            q = rng.randint(11, 450)
+            a = b * q
+            return rng.choice([
+                f"$$\\frac{{{a}}}{{{b}}} = {q}$$\n",
+                f"Dividing evenly: ${a} \\div {b} = {q}$ (check: ${q} \\times {b} = {a}$).\n",
+            ])
+        if kind == "div_dec":
+            a = rng.randint(10, 500)
+            b = rng.choice([1.1, 1.2, 1.25, 1.5, 0.8, 0.75, 0.9, 2.5, 1.05, 1.15])
+            q = a / b
+            return f"Divide by decimal: $$\\frac{{{a}}}{{{b}}} = {q:.4g}$$\n"
+        if kind == "chain":
+            a, b = rng.randint(2, 30), rng.randint(15, 250)
+            c, d = rng.randint(2, 30), rng.randint(15, 250)
+            p1, p2 = a * b, c * d
+            return (
+                f"1. First part: ${a} \\times {b} = {p1}$\n"
+                f"2. Second part: ${c} \\times {d} = {p2}$\n"
+                f"3. Combined total: $${p1} + {p2} = {p1+p2}$$\n"
+            )
+        if kind == "pct":
+            pct = rng.choice([5, 10, 12, 15, 20, 25, 30, 40, 50, 75])
+            base = rng.randint(2, 80) * 10
+            delta = (base * pct) / 100.0
+            d_str = str(int(delta)) if delta.is_integer() else f"{delta:.2f}"
+            rem = base - delta
+            r_str = str(int(rem)) if rem.is_integer() else f"{rem:.2f}"
+            return f"${pct}\\%$ of ${base}$ is ${d_str}$, so ${base} - {d_str} = {r_str}$ and ${base} + {d_str} = {base+delta:g}$.\n"
+        den = rng.choice([2, 3, 4, 5, 6, 8, 12])
+        num = rng.randint(1, den - 1)
+        mult = rng.randint(4, 120) * den
+        val = (mult // den) * num
+        return f"Compute fraction: $$\\frac{{{num}}}{{{den}}} \\times {mult} = {val}$$, remainder $= {mult} - {val} = {mult-val}$.\n"
+
+    buf: list[str] = []
+    while len(all_ids) < target_toks:
+        buf.append(_gen_expr())
+        if len(buf) >= 24:
+            all_ids.extend(tok("\n".join(buf), add_special_tokens=False).input_ids)
+            buf = []
+    chunks = [torch.tensor(all_ids[i : i + seq_len], dtype=torch.long) for i in range(0, len(all_ids) - seq_len, seq_len)]
+    print(f"[data] synthetic arithmetic: +{len(chunks[:n_chunks])} chunks", flush=True)
+    return chunks[:n_chunks]
+
+
 def build_mixed_train_chunks(
     tok,
     seq_len: int = 512,
@@ -51,12 +137,15 @@ def build_mixed_train_chunks(
     profile: str = "default",
 ) -> list[torch.Tensor]:
     """
-    Build packed training chunks across prose, chat+<think>, math, code, and tools.
+    Build packed training chunks across prose, chat+<think>, math, synthetic arithmetic, code, and tools.
     - profile="default":     30% prose, 25% chat/think, 15% math, 15% code, 15% tools
     - profile="reasoning":   20% prose, 30% think/chat (20% OpenThoughts + 10% SmolTalk),
                              25% math (15% MetaMathQA + 10% GSM8K train), 15% code, 10% tools
     - profile="balanced_v6": 35% prose, 30% chat/think (15% SmolTalk + 15% OpenThoughts),
                              20% math (8% GSM8K train + 12% MetaMathQA), 10% code, 5% tools
+    - profile="balanced_v7": 30% prose, 25% chat/think (12.5% SmolTalk + 12.5% OpenThoughts),
+                             15% synthetic multi-digit arithmetic, 18% math (GSM8K train + MetaMathQA),
+                             8% code, 4% tools
     All completions include FULL assistant turns (never dangling </think> prompts).
     """
     from datasets import load_dataset
@@ -66,10 +155,13 @@ def build_mixed_train_chunks(
     eos = [tok.eos_token_id] if tok.eos_token_id is not None else []
     buckets: list[torch.Tensor] = []
 
+    p_arith = 0.0
     if profile == "reasoning":
         p_prose, p_chat, p_math, p_code = 0.20, 0.30, 0.25, 0.15
     elif profile == "balanced_v6":
         p_prose, p_chat, p_math, p_code = 0.35, 0.30, 0.20, 0.10
+    elif profile == "balanced_v7":
+        p_prose, p_chat, p_arith, p_math, p_code = 0.30, 0.25, 0.15, 0.18, 0.08
     else:
         p_prose, p_chat, p_math, p_code = 0.30, 0.25, 0.15, 0.15
 
@@ -123,7 +215,12 @@ def build_mixed_train_chunks(
             print(f"[data] skipped {ds_name}: {e}", flush=True)
     buckets.extend(chat_chunks)
 
-    # 3. Math (in reasoning profile: explicitly mix MetaMathQA + GSM8K train split!)
+    # 2b. Synthetic multi-digit arithmetic (balanced_v7)
+    if p_arith > 0.0:
+        n_arith = int(target_chunks * p_arith)
+        buckets.extend(_build_synthetic_arith_chunks(tok, seq_len, n_arith, seed=seed))
+
+    # 3. Math (in reasoning/balanced_v6/balanced_v7: explicitly mix MetaMathQA + GSM8K train split!)
     n_math = int(target_chunks * p_math)
     math_chunks: list[torch.Tensor] = []
     math_sources = (
@@ -131,7 +228,7 @@ def build_mixed_train_chunks(
             ("openai/gsm8k", "main", "question", "answer", int(n_math * 0.40)),
             ("meta-math/MetaMathQA", None, "query", "response", n_math),
         ]
-        if profile in ("reasoning", "balanced_v6")
+        if profile in ("reasoning", "balanced_v6", "balanced_v7")
         else [
             ("meta-math/MetaMathQA", None, "query", "response", n_math),
             ("openai/gsm8k", "main", "question", "answer", n_math),

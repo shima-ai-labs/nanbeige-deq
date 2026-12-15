@@ -116,7 +116,7 @@ def main() -> None:
     ap.add_argument("--w-k2-aux", type=float, default=0.25, help="Aux K=2 KL weight when K_roll >= 3")
     ap.add_argument("--w-z12", type=float, default=0.0, help="Gentle ||z_1 - stopgrad(z_2)||^2 manifold pull")
     ap.add_argument("--k-choices", default="2,3", help="Comma-separated unroll depths sampled per microbatch")
-    ap.add_argument("--data-profile", choices=("default", "reasoning", "balanced_v6"), default="default")
+    ap.add_argument("--data-profile", choices=("default", "reasoning", "balanced_v6", "balanced_v7"), default="default")
     ap.add_argument("--spring-sigma", type=float, default=0.20)
     ap.add_argument("--spring-target-lip", type=float, default=0.55)
     ap.add_argument("--spring-min-lip", type=float, default=0.0, help="Lower spectral band floor (e.g. 0.45)")
