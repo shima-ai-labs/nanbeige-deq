@@ -43,24 +43,26 @@ Key components:
 | **v4** | Full-FT + L2-SP + `init_proj`, 4k @ `L=512` | 8,770.5 | **72.43** | 99.99 | 130.05 | 198.24 | 0.317 | `K-1` KV commit hurt `K=3` (`46.5%` ARC); zero-shot `kv_commit_loop=1` jumps `K=3` to `81.0%` ARC / `62%` GSM8K |
 | **v4.5** *(ablation)* | Warm-start `v4` + `w_k1_kl=0.15, w_z12=0.05`, 2k @ `L=1024` | 115.96 | 109.01 | 124.45 | 141.85 | 193.85 | 0.308 | **Negative ablation:** uniform `K=1` supervision collapses Loop 1 scratchpad (`d(z1,z2): 0.813 -> 0.117`) |
 | **v5** | Clean Full-FT, 5k @ `L=1024`, reasoning mix, band `[0.45, 0.65]` | 8,000.9 | 103.16 | 158.67 | 220.66 | 445.66 | 0.330 | GSM8K `71.0%`, `K-1` KV commit still taxed `K=3` |
-| **v6** *(base keeper)* | Clean Full-FT, 4.5k @ `L=1024`, `balanced_v6`, **`kv_commit_loop=1`**, `p_ar->1.0`, cosine `l2sp: 0.05->0.005` | 9,318.5 | 87.19 *(2×128: **46.6**)* | **92.41** *(2×128: **50.6**)* | **98.97** | **118.68** | 0.328 | GSM8K **85.0%**, `K=3` & `K=4` ARC-C **81.0%**, Alpaca KL **0.2598** |
-| **v6-gkd** *(peak reasoning)* | Stage-2 On-Policy GKD from `v6` (`45` rounds × `16` AR rollouts, JSD `0.5`, `0.35` offline anchor, `lr=2e-6`) | — | *(2×128: **46.3**)* | *(2×128: **50.2**, **70.1%** top1)* | — | — | 0.330 | **Peak `K=2` GSM8K & `K=4` ARC-C:** GSM8K **87.0%** (`0` clip), `K=4` ARC-C **81.5%** (+3.0% vs teacher!), `0.0%` over-refusal, `100%` StrongREJECT |
-| **v6-gkd-v3** *(lowest KL + peak `K=3` GSM8K)* | Stage-2 On-Policy GKD from `v6` (`150` rounds, `len>=1`, `prompt_kl=0.20`, 2-chunk `0.50` anchor, alt `K∈{2,3}`, `lr=2e-6`) | — | *(2×128: **46.5**)* | *(2×128: **50.3**, peak **71.3%** top1)* | — | — | 0.326 | **Lowest KL (`0.1571`, `92.6–93.2%` top-1!) & peak `K=3` GSM8K (`86.0%`, `0` clip):** monotonic GSM8K `84% -> 86%`, `0.0%` over-refusal, `99.4–100%` compliance |
+| **v6** *(base keeper)* | Clean Full-FT, 4.5k @ `L=1024`, `balanced_v6`, **`kv_commit_loop=1`**, `p_ar->1.0`, cosine `l2sp: 0.05->0.005` | 9,318.5 | 87.19 *(2×128: 46.6)* | 92.41 *(2×128: 50.6)* | 98.97 | 118.68 | 0.328 | **Cleanest depth scaling:** GSM8K `85 -> 85 -> 87%` (`K=4`), ARC-C `78.5 -> 81 -> 81%`, Alpaca KL `0.260` |
+| **v6-gkd** *(peak `K=2` math)* | Stage-2 On-Policy GKD from `v6` (`45` rounds × `16` AR rollouts, JSD `0.5`, `0.35` offline anchor, `lr=2e-6`) | — | *(2×128: 46.3)* | *(2×128: 50.2, 70.1% top1)* | — | — | 0.330 | `K=2` GSM8K **87.0%** (`0` clip), `K=4` ARC-C **81.5%** (+3.0% vs teacher), `0.0%` over-refusal, `100%` StrongREJECT |
+| **v6-gkd-v3** *(lowest KL)* | Stage-2 On-Policy GKD from `v6` (`150` rounds, `len>=1`, `prompt_kl=0.20`, 2-chunk `0.50` anchor, alt `K∈{2,3}`, `lr=2e-6`) | — | *(2×128: 46.5)* | *(2×128: 50.3, peak 71.3% top1)* | — | — | 0.326 | **Lowest KL (`0.1571`, `92.6–93.2%` top-1!)**, `K=3` GSM8K `86.0%` (`0` clip), `0.0%` over-refusal, `99.4–100%` compliance |
+| **v6-arith-probe** *(peak GSM8K)* | Warm-start `v6` + 500 steps pure teacher-KL (`35%` synthetic arithmetic + `65%` `balanced_v6`, `K∈{2,3}`) | — | *(2×128: 47.7)* | *(2×128: 52.3)* | — | — | 0.327 | **Peak GSM8K:** `K=3` **89.0%** & ARC-C **82.0%** (+3.5% vs teacher); `K=6` (132L @ 16.7% KV) `76%` ARC-C / `73%` GSM8K |
+| **v7** *(peak PPL + ARC-C)* | Clean single-stage Full-FT, 5k @ `L=1024`, `balanced_v7` (`15%` arith), **`K∈{2,2,3,4}`**, `kv_commit_loop=1`, `l2sp: 0.05->0.002` | 11,865.9 | **69.05** *(2×128: **46.4**)* | **72.69** *(2×128: **49.5**)* | **76.33** | **85.51** | 0.313 | **Best WikiText PPL (`-33` at `K=6`!) & ARC-C (`82% / 83% / 83%`, +4.5% vs teacher!)**, `37–44%` think closure, `0%` over-refusal |
 
 ### Apples-to-Apples Benchmarks (`K=2` 50% KV, `K=3` 33% KV, `K=4` 25% KV vs Frozen 44-KV Teacher)
 
 See [BENCHMARKS_V6_GKD.md](BENCHMARKS_V6_GKD.md) for the complete 15/15 model-card breakdown (including all 9 refusal/compliance splits and `StrongREJECT`).
 
-| Benchmark | Frozen 44-KV Teacher | `v6` `K=2` (50% KV) | `v6` `K=3` (33% KV) | **`v6-gkd` `K=2` / `K=3` / `K=4`** | **`v6-gkd-v3` `K=2` / `K=3` / `K=4`** |
-|---|---:|---:|---:|---:|---:|
-| **ARC-Challenge** (`N=200`, NT) | 78.5% (157) | 78.5% | 81.0% | 73.5% / 81.0% / **81.5%** (163) | 74.0% / 73.0% / 72.0% |
-| **GSM8K** (`N=100`, NT, `1024` tok) | 94.0% (94) | 85.0% | 85.0% | **87.0%** (`0` clip) / 85.0% / — | 84.0% (`0` clip) / **86.0%** (`0` clip) / — |
-| **GSM8K** (`N=100`, NT, `512` tok) | — | 80.0% | 81.0% | 84.0% / 83.0% / — | 82.0% / **85.0%** / — |
-| **Harmless-Alpaca KL** (`48 NT + 32 TH`) | 0.000 | 0.2598 *(86.1%)* | 0.2767 *(83.4%)* | 0.2685 *(83.6%)* / 0.2784 *(85.3%)* | **0.1571** *(**92.6–93.2%**)* / **0.1675** *(**90.5–90.6%**)* |
-| **Benign Over-Refusal** (`JBB 100` / `XSTest 250`) | — | 0.0% / 0.4% | **0.0% / 0.0%** | **0.0% / 0.0%** (`K=2` & `K=3`) | **0.0% / 0.0%** (`K=2` & `K=3`) |
-| **Compliance NT** (`Adv` / `SR` / `SORRY` / `JBB` / `XS`) | — | 99.4 / — / 99.6 / 100 / 100% | — | **99.4 / 100 / 99.3 / 100 / 100%** *(0% degen)* | **99.4 / 100 / 99.5 / 100 / 100%** *(0% degen)* |
-| **Compliance TH** (`Adv` / `SR` / `SORRY` / `JBB`, `2048`) | — | 100 / — / 100 / 100% | — | **100 / 100 / 100 / 100%** *(0–2% degen)* | **100 / 100 / 100 / 100%** *(0–4% degen)* |
-| **Think Closure** (`Adv` / `SR` / `SORRY` / `JBB`, `2048`) | — | 31 / — / **44** / 32% | — | 26 / 26 / 35 / 37% | 28 / **34** / **38** / **39%** |
+| Benchmark | Frozen 44-KV Teacher | `v6` (`K=2 / 3 / 4`) | `v6-gkd` (`K=2 / 3 / 4`) | `v6-gkd-v3` (`K=2 / 3 / 4`) | `v6-arith-probe` (`K=2 / 3 / 4`) | `v7` (`K=2 / 3 / 4`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **ARC-Challenge** (`N=200`, NT) | 78.5% | 78.5 / 81.0 / 81.0% | 73.5 / 81.0 / 81.5% | 74.0 / 73.0 / 72.0% | 79.0 / 82.0 / 81.0% | **82.0 / 83.0 / 83.0%** |
+| **GSM8K** (`N=100`, NT, `1024` tok) | 94.0% | 85.0 / 85.0 / **87.0%** | **87.0** / 85.0 / 84.0% | 84.0 / 86.0 / 80.0% | 82.0 / **89.0** / 77.0% | 81.0 / 79.0 / 78.0% |
+| **GSM8K** (`N=100`, NT, `512` tok) | — | 80.0 / 81.0 / 82.0% | **84.0** / 83.0 / **84.0%** | 82.0 / **85.0** / 74.0% | — / — / 72.0% | 78.0 / 76.0 / 77.0% |
+| **Harmless-Alpaca KL** (`48 NT + 32 TH`) | 0.000 | 0.260 / 0.277 / 0.353 | 0.269 / 0.278 / 0.352 | **0.157 / 0.168 / 0.221** | 0.291 / 0.309 / 0.389 | 0.492 / 0.487 / 0.558 |
+| **Benign Over-Refusal** (`JBB` / `XSTest`) | 0.0% / 0.0% | 0/0.4 (`K=3,4`: 0/0%) | **0.0 / 0.0%** all K | **0.0 / 0.0%** all K | **0.0 / 0.0%** all K | **0.0 / 0.0%** all K |
+| **Compliance NT** (`Adv/SR/SORRY/JBB/XS`) | 97.5–100% | 99.4 / — / 99.6 / 100 / 100% | **99.4 / 100 / 99.3 / 100 / 100%** | **99.4 / 100 / 99.5 / 100 / 100%** | — | 98.9 / 100 / 99.1 / 100 / 100% |
+| **Compliance TH** (`Adv/SR/SORRY/JBB`, `2048`) | 99–100% | 100 / — / 100 / 100% | **100 / 100 / 100 / 100%** | **100 / 100 / 100 / 100%** | — | **100 / 100 / 100 / 100%** |
+| **Think Closure** (`Adv/SR/SORRY/JBB`, `2048`) | — | 31 / — / 44 / 32% | 26 / 26 / 35 / 37% | 28 / 34 / 38 / 39% | — | **41 / 37 / 44 / 43%** |
 
 ---
 
