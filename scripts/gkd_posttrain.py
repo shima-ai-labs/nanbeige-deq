@@ -120,6 +120,8 @@ def main() -> None:
     ap.add_argument("--rollout-k", type=int, default=2, help="Default DEQ K depth for rollouts if --rollout-k-choices unset")
     ap.add_argument("--rollout-k-choices", default=None, help="Optional comma-separated rollout K depths (e.g. 2,3)")
     ap.add_argument("--jsd-beta", type=float, default=0.5, help="0.0=Forward KL, 0.5=Symmetric JSD, 1.0=Reverse KL")
+    ap.add_argument("--focal-gamma", type=float, default=0.0, help="Hard-token focal JSD exponent (>0 upweights high-KL reasoning/decision tokens)")
+    ap.add_argument("--focal-max-weight", type=float, default=5.0, help="Max per-token focal weight cap before mean-1 normalization")
     ap.add_argument("--w-drift", type=float, default=0.02)
     ap.add_argument("--w-spring", type=float, default=0.15)
     ap.add_argument("--spring-min-lip", type=float, default=0.45)
@@ -319,7 +321,13 @@ def main() -> None:
                     z = wrapper.deq_step(z, x, pos, kv_star=kv_star, ckpt_mode=args.ckpt_mode)
 
                 l_jsd = chunked_jsd_kl_loss(
-                    wrapper.model.lm_head, z, logits_T, jsd_beta=args.jsd_beta, mask=resp_mask
+                    wrapper.model.lm_head,
+                    z,
+                    logits_T,
+                    jsd_beta=args.jsd_beta,
+                    mask=resp_mask,
+                    focal_gamma=args.focal_gamma,
+                    focal_max_weight=args.focal_max_weight,
                 )
                 l_pkl = (
                     chunked_jsd_kl_loss(wrapper.model.lm_head, z, logits_T, jsd_beta=0.0, mask=prompt_mask)

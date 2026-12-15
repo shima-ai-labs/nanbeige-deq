@@ -40,12 +40,15 @@ def chunked_jsd_kl_loss(
     chunk_tokens: int = 512,
     jsd_beta: float = 0.0,
     mask: torch.Tensor | None = None,
+    focal_gamma: float = 0.0,
+    focal_max_weight: float = 5.0,
 ) -> torch.Tensor:
     """
     Chunked exact full-vocab generalized JSD / KL loss over optional token mask:
       - jsd_beta == 0.0: Forward KL  KL(p_T || p_S)
       - jsd_beta == 1.0: Reverse KL  KL(p_S || p_T)
       - 0 < jsd_beta < 1: Generalized JSD  (1 - beta) KL(p_T || m) + beta KL(p_S || m), m = (1-beta)p_T + beta p_S
+      - focal_gamma > 0: stop-grad hard-token reweighting w_t ∝ (d_t / mean(d))^focal_gamma (mean-1 normalized)
     """
     z_flat = z_student.reshape(-1, z_student.shape[-1])
     t_flat = logits_teacher.reshape(-1, logits_teacher.shape[-1])
@@ -67,19 +70,26 @@ def chunked_jsd_kl_loss(
         log_p_t = F.log_softmax(lg_t, dim=-1)
         if jsd_beta <= 0.0:
             p_t = log_p_t.exp()
-            chunk_loss = F.kl_div(log_p_s, p_t, reduction="sum")
+            per_tok = F.kl_div(log_p_s, p_t, reduction="none").sum(dim=-1)
         elif jsd_beta >= 1.0:
             p_s = log_p_s.exp()
-            # KL(p_S || p_T) = sum p_S * (log_p_S - log_p_T)
-            chunk_loss = (p_s * (log_p_s - log_p_t)).sum()
+            per_tok = (p_s * (log_p_s - log_p_t)).sum(dim=-1)
         else:
             p_s = log_p_s.exp()
             p_t = log_p_t.exp()
             m = ((1.0 - jsd_beta) * p_t + jsd_beta * p_s).clamp(min=1e-12)
             log_m = m.log()
-            kl_t = (p_t * (log_p_t - log_m)).sum()
-            kl_s = (p_s * (log_p_s - log_m)).sum()
-            chunk_loss = (1.0 - jsd_beta) * kl_t + jsd_beta * kl_s
+            kl_t = (p_t * (log_p_t - log_m)).sum(dim=-1)
+            kl_s = (p_s * (log_p_s - log_m)).sum(dim=-1)
+            per_tok = (1.0 - jsd_beta) * kl_t + jsd_beta * kl_s
+
+        if focal_gamma > 0.0 and per_tok.shape[0] > 1:
+            d_det = per_tok.detach().clamp(min=1e-6)
+            w = (d_det / d_det.mean().clamp(min=1e-6)).pow(focal_gamma).clamp(min=0.25, max=focal_max_weight)
+            w = w / w.mean().clamp(min=1e-6)
+            chunk_loss = (w * per_tok).sum()
+        else:
+            chunk_loss = per_tok.sum()
         total = total + chunk_loss * (temp * temp)
 
     return total / n_tok
