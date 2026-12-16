@@ -405,3 +405,69 @@ def test_kv_commit_loop_0_exact_equivalence_and_adaptive_early_exit():
     lg_t_hard = torch.zeros(1, 4, 64)  # uniform teacher (max_p = 1/64 < 0.85 -> all hard)
     lk_zero, efrac = chunked_gated_k1_loss(w.model.lm_head, z_flat, lg_t_hard, conf_thresh=0.85, hard_cap=0.55)
     assert efrac == 0.0 and lk_zero.item() == 0.0
+
+
+def test_mixed_commit_early_exit_exact_equivalence():
+    """
+    With kv_commit_loop=1 + mixed-commit adaptive early exit:
+      - Easy tokens exit at K=1 and commit KV(z_0)
+      - Hard tokens run K=2 (or K=3) and commit deep KV(z_1)
+      1. Sequential AR mixed-commit KV matches parallel kv_mixed = where(easy, KV(z_0), KV(z_1)) to <1e-5!
+      2. Mixed-commit ar_step_token_adaptive runs cleanly and compute_spring_losses(mixed_kv_commit=True) backprops cleanly!
+    """
+    import copy
+
+    torch.manual_seed(13)
+    s = TinyNanbeige()
+    t = copy.deepcopy(s)
+    w = DEQWrapper(s, mode="full", teacher_model=t, use_init_proj=True, kv_commit_loop=1)
+    nn.init.normal_(w.u_proj.weight, std=0.05)
+    nn.init.normal_(w.init_proj.weight, std=0.05)
+
+    ids = torch.randint(0, 64, (1, 8))
+    pos = torch.arange(8).unsqueeze(0)
+    x = w.base.embed_tokens(ids)
+
+    with torch.no_grad():
+        # Run sequential AR with per-token mixed depth: K=1 on easy tokens (commits KV(z_0)), K=2 on hard (commits KV(z_1))
+        k_seq = [1, 2, 1, 2, 2, 1, 2, 1]
+        kv_c: dict = {}
+        zs_seq = []
+        for idx_t, kt in enumerate(k_seq):
+            zt, _ = w.ar_step_token(ids[:, idx_t : idx_t + 1], idx_t, kv_c, K=kt)
+            zs_seq.append(zt)
+        out_seq = torch.cat(zs_seq, dim=1)
+
+        # Parallel unroll under exact kv_mixed (= kv_c) matches every K=1 and K=2 position to <1e-5!
+        kv_mixed = [kv_c[l] for l in range(len(w.base.layers))]
+        z0 = w.init_state(x)
+        z1 = w.deq_step(z0, x, pos, kv_star=kv_mixed)
+        z2 = w.deq_step(z1, x, pos, kv_star=kv_mixed)
+        for idx_t, kt in enumerate(k_seq):
+            ref = z1[:, idx_t] if kt == 1 else z2[:, idx_t]
+            diff = (ref - out_seq[:, idx_t]).abs().max().item()
+            assert diff < 1e-5, f"mixed-commit parallel vs AR mismatch at t={idx_t} (K={kt}): {diff}"
+
+        # Adaptive early exit with kv_commit_loop=1 commits KV(z_0) when exiting at K=1 and KV(z_1) when running K=2
+        z_ad1, ak1, er1 = w.ar_forward_adaptive(ids, K_max=2, exit_conf=0.001)
+        z_k1, _ = w.ar_forward(ids, K=1)
+        assert ak1 == 1.0 and er1 == 1.0 and (z_ad1 - z_k1).abs().max().item() < 1e-6
+
+        z_ad2, ak2, er2 = w.ar_forward_adaptive(ids, K_max=2, exit_conf=0.9999)
+        z_k2, _ = w.ar_forward(ids, K=2)
+        assert ak2 == 2.0 and er2 == 0.0 and (z_ad2 - z_k2).abs().max().item() < 1e-6
+
+    cfg = SpringLossConfig(
+        ckpt_mode="none",
+        k_choices=(2, 3),
+        w_k1_kl=0.25,
+        k1_conf_thresh=0.05,
+        k1_hard_cap=0.60,
+        w_k1_hard_cap=0.5,
+        mixed_kv_commit=True,
+        kl_chunk_tokens=4,
+    )
+    loss, m = compute_spring_losses(w, ids, cfg, ar_kv_prob=1.0)
+    loss.backward()
+    assert loss.item() > 0.0 and m["kl1"] > 0.0
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())

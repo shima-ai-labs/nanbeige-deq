@@ -116,6 +116,7 @@ def main() -> None:
     ap.add_argument("--k1-conf-thresh", type=float, default=0.0, help="If >0, gate K=1 KL to easy tokens with teacher max_prob >= thresh")
     ap.add_argument("--k1-hard-cap", type=float, default=0.55, help="Anti-overconfidence cap for student K=1 max_prob on hard tokens")
     ap.add_argument("--w-k1-hard-cap", type=float, default=0.5, help="Weight of anti-overconfidence hinge inside gated K=1 loss")
+    ap.add_argument("--mixed-kv-commit", action="store_true", help="Mixed-commit early exit (kv_commit_loop=1): easy tokens commit KV(z_0), hard tokens commit deep KV(z_1)")
     ap.add_argument("--w-k2-aux", type=float, default=0.25, help="Aux K=2 KL weight when K_roll >= 3")
     ap.add_argument("--w-z12", type=float, default=0.0, help="Gentle ||z_1 - stopgrad(z_2)||^2 manifold pull")
     ap.add_argument("--k-choices", default="2,3", help="Comma-separated unroll depths sampled per microbatch")
@@ -268,6 +269,7 @@ def main() -> None:
         k1_conf_thresh=args.k1_conf_thresh,
         k1_hard_cap=args.k1_hard_cap,
         w_k1_hard_cap=args.w_k1_hard_cap,
+        mixed_kv_commit=args.mixed_kv_commit,
         w_k2_aux=args.w_k2_aux,
         w_z12=args.w_z12,
         spring_sigma=args.spring_sigma,
@@ -432,7 +434,7 @@ def main() -> None:
                 k1_str = f"K=1: PPL={ar1['ppl']:.1f} KL={ar1['kl']:.2f} | "
             adapt_info = None
             adapt_str = ""
-            if wrapper.kv_commit_loop == 0 and args.w_k1_kl > 0.0:
+            if wrapper.kv_commit_loop in (0, 1) and args.w_k1_kl > 0.0 and (wrapper.kv_commit_loop == 0 or args.mixed_kv_commit):
                 tau = args.k1_conf_thresh if args.k1_conf_thresh > 0.0 else 0.85
                 ad_nlls, ad_kls, ad_t1, ad_ex, ad_ak = [], [], [], [], []
                 with torch.no_grad(), amp_ctx():

@@ -497,6 +497,9 @@ class DEQWrapper(nn.Module):
         for loop_idx in range(K_max):
             commit = loop_idx == commit_idx
             h = z
+            loop0_kv: Optional[dict[int, tuple[torch.Tensor, torch.Tensor]]] = (
+                {} if (loop_idx == 0 and commit_idx > 0 and K_max > 1 and exit_conf > 0.0) else None
+            )
             for l_idx, layer in enumerate(self.base.layers):
                 residual = h
                 hn = layer.input_layernorm(h)
@@ -514,6 +517,8 @@ class DEQWrapper(nn.Module):
                     ka, va = k, v
                 if commit:
                     kv_cache[l_idx] = (ka, va)
+                elif loop0_kv is not None:
+                    loop0_kv[l_idx] = (ka, va)
                 kr = repeat_kv(ka, attn.num_key_value_groups)
                 vr = repeat_kv(va, attn.num_key_value_groups)
                 out = F.scaled_dot_product_attention(q, kr, vr, is_causal=False)
@@ -522,11 +527,13 @@ class DEQWrapper(nn.Module):
                 h = h + layer.mlp(layer.post_attention_layernorm(h))
             z = (1.0 - beta) * z + beta * self.base.norm(h + ux)
 
-            if loop_idx == 0 and self.kv_commit_loop == 0 and K_max > 1 and exit_conf > 0.0:
+            if loop_idx == 0 and K_max > 1 and exit_conf > 0.0 and self.kv_commit_loop in (0, 1):
                 lg1 = self.model.lm_head(z).float()
                 conf_t = F.softmax(lg1, dim=-1).max(dim=-1).values
                 k1_conf = float(conf_t.min().item())
                 if k1_conf >= exit_conf:
+                    if loop0_kv is not None:
+                        kv_cache.update(loop0_kv)
                     k_used = 1
                     break
 
