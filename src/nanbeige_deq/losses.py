@@ -17,7 +17,10 @@ class SpringLossConfig:
     w_hid: float = 0.2
     w_drift: float = 0.08
     w_spring: float = 0.25
-    w_k1_kl: float = 0.0  # Anytime-depth K=1 KL weight (e.g. 0.15 makes K=1 usable & aligns KV(z_1)≈KV(z_2))
+    w_k1_kl: float = 0.0  # Anytime-depth K=1 KL weight (e.g. 0.25 with k1_conf_thresh=0.85 for easy-token early exit)
+    k1_conf_thresh: float = 0.0  # If >0, apply K=1 KL ONLY where teacher max_prob >= thresh (preserves hard-token scratchpad)
+    k1_hard_cap: float = 0.55  # Anti-overconfidence hinge cap for student K=1 max_prob on hard tokens
+    w_k1_hard_cap: float = 0.5  # Weight of anti-overconfidence hinge inside gated K=1 loss
     w_k2_aux: float = 0.25  # Auxiliary K=2 KL weight when K_roll >= 3
     w_z12: float = 0.0  # Gentle ||z_1 - stopgrad(z_2)||^2 pull to unify K=2 & K=3 KV manifolds
     spring_sigma: float = 0.20
@@ -105,6 +108,59 @@ def _chunked_kl_loss(
     return chunked_jsd_kl_loss(lm_head, z_student, logits_teacher, temp=temp, chunk_tokens=chunk_tokens, jsd_beta=0.0)
 
 
+def chunked_gated_k1_loss(
+    lm_head: torch.nn.Module,
+    z_k1: torch.Tensor,
+    logits_teacher: torch.Tensor,
+    conf_thresh: float = 0.85,
+    hard_cap: float = 0.55,
+    w_hard_cap: float = 0.5,
+    temp: float = 1.0,
+    chunk_tokens: int = 512,
+) -> tuple[torch.Tensor, float]:
+    """
+    Confidence-gated K=1 loss for zero-router adaptive early exit:
+      - Easy tokens (teacher max_prob >= conf_thresh): forward KL(p_T || p_{S,1})
+      - Hard tokens (teacher max_prob < conf_thresh): anti-overconfidence hinge
+        w_hard_cap * relu(max_p_{S,1} - hard_cap)^2 (zero gradient whenever max_p_{S,1} <= hard_cap,
+        keeping Loop 0's hidden scratchpad untouched while preventing false K=1 exits).
+    Returns (loss, easy_token_fraction).
+    """
+    z_flat = z_k1.reshape(-1, z_k1.shape[-1])
+    t_flat = logits_teacher.reshape(-1, logits_teacher.shape[-1])
+    n_tok = z_flat.shape[0]
+    easy_kl_sum = z_flat.new_zeros((), dtype=torch.float32)
+    hard_pen_sum = z_flat.new_zeros((), dtype=torch.float32)
+    n_easy = 0
+    n_hard = 0
+
+    for s in range(0, n_tok, chunk_tokens):
+        e = min(s + chunk_tokens, n_tok)
+        lg_s = lm_head(z_flat[s:e]).float() / temp
+        lg_t = t_flat[s:e].float() / temp
+        log_p_s = F.log_softmax(lg_s, dim=-1)
+        p_t = F.softmax(lg_t, dim=-1)
+        easy = p_t.max(dim=-1).values >= conf_thresh
+        hard = ~easy
+
+        ce = int(easy.sum().item())
+        ch = int(hard.sum().item())
+        if ce > 0:
+            easy_kl_sum = easy_kl_sum + F.kl_div(log_p_s[easy], p_t[easy], reduction="sum") * (temp * temp)
+            n_easy += ce
+        if ch > 0 and w_hard_cap > 0.0:
+            max_p_s = log_p_s[hard].exp().max(dim=-1).values
+            hard_pen_sum = hard_pen_sum + F.relu(max_p_s - hard_cap).pow(2).sum()
+            n_hard += ch
+
+    loss = z_flat.new_zeros((), dtype=torch.float32)
+    if n_easy > 0:
+        loss = loss + easy_kl_sum / n_easy
+    if n_hard > 0 and w_hard_cap > 0.0:
+        loss = loss + w_hard_cap * (hard_pen_sum / n_hard)
+    return loss, float(n_easy) / max(1, n_tok)
+
+
 def compute_spring_losses(
     wrapper: DEQWrapper,
     input_ids: torch.Tensor,
@@ -129,28 +185,35 @@ def compute_spring_losses(
 
     wrapper.toggle["student"] = True
     x = wrapper.base.embed_tokens(input_ids)
-    with torch.no_grad():
-        # Merged 1-pass kv_T + z_eq (saves a full 22-layer forward pass vs separate extract + step!)
-        kv_T, z_eq = wrapper.extract_kv_star_and_step(z_T, x, pos)
-        if ar_kv_prob > 0.0 and random.random() < ar_kv_prob:
-            # Match real AR decode: commit KV from z_{commit_idx} (e.g. z_1 when kv_commit_loop=1 for all K>=2!)
-            commit_idx = wrapper.resolve_commit_loop(K_roll)
-            kv_seed = kv_T
-            n_passes = 1 + (cfg.ar_kv_refine_steps if wrapper.kv_commit_loop >= 0 else 0)
-            for _ in range(n_passes):
-                z_prev = wrapper.init_state(x)
-                for _ in range(commit_idx):
-                    z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_seed, ckpt_mode="none")
-                kv_seed = wrapper.extract_kv_star(z_prev, pos)
-            kv_star = kv_seed
-        else:
-            kv_star = wrapper.extract_kv_star(z_eq, pos)
+    z0_init = wrapper.init_state(x)
+    if wrapper.kv_commit_loop == 0:
+        # Exact Loop-0 KV(z_0) commit: 1:1 identical between parallel training and sequential AR for all K>=1!
+        with torch.no_grad():
+            kv_star = wrapper.extract_kv_star(z0_init.detach(), pos)
+    else:
+        with torch.no_grad():
+            # Merged 1-pass kv_T + z_eq (saves a full 22-layer forward pass vs separate extract + step!)
+            kv_T, z_eq = wrapper.extract_kv_star_and_step(z_T, x, pos)
+            if ar_kv_prob > 0.0 and random.random() < ar_kv_prob:
+                # Match real AR decode: commit KV from z_{commit_idx} (e.g. z_1 when kv_commit_loop=1 for all K>=2!)
+                commit_idx = wrapper.resolve_commit_loop(K_roll)
+                kv_seed = kv_T
+                n_passes = 1 + (cfg.ar_kv_refine_steps if wrapper.kv_commit_loop >= 0 else 0)
+                for _ in range(n_passes):
+                    z_prev = wrapper.init_state(x)
+                    for _ in range(commit_idx):
+                        z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_seed, ckpt_mode="none")
+                    kv_seed = wrapper.extract_kv_star(z_prev, pos)
+                kv_star = kv_seed
+            else:
+                kv_star = wrapper.extract_kv_star(z_eq, pos)
 
-    z = wrapper.init_state(x)
+    z = z0_init
     z_k1 = None
     z_k2 = None
     for k in range(K_roll):
-        z = wrapper.deq_step(z, x, pos, kv_star=kv_star, ckpt_mode=cfg.ckpt_mode)
+        step_kv = None if (wrapper.kv_commit_loop == 0 and k == 0) else kv_star
+        z = wrapper.deq_step(z, x, pos, kv_star=step_kv, ckpt_mode=cfg.ckpt_mode)
         if k == 0:
             z_k1 = z
         elif k == 1:
@@ -161,23 +224,37 @@ def compute_spring_losses(
     )
     l_kl = l_kl_final
     kl1_val = 0.0
+
+    def _compute_k1_loss(zk1: torch.Tensor) -> torch.Tensor:
+        if cfg.k1_conf_thresh > 0.0:
+            lk1, _ = chunked_gated_k1_loss(
+                wrapper.model.lm_head,
+                zk1,
+                logits_T,
+                conf_thresh=cfg.k1_conf_thresh,
+                hard_cap=cfg.k1_hard_cap,
+                w_hard_cap=cfg.w_k1_hard_cap,
+                temp=cfg.kl_temp,
+                chunk_tokens=cfg.kl_chunk_tokens,
+            )
+            return lk1
+        return _chunked_kl_loss(
+            wrapper.model.lm_head, zk1, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
+        )
+
     if K_roll >= 3 and z_k2 is not None and cfg.w_k2_aux > 0.0:
         l_kl2 = _chunked_kl_loss(
             wrapper.model.lm_head, z_k2, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
         )
         if cfg.w_k1_kl > 0.0 and z_k1 is not None:
-            l_kl1 = _chunked_kl_loss(
-                wrapper.model.lm_head, z_k1, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
-            )
+            l_kl1 = _compute_k1_loss(z_k1)
             kl1_val = l_kl1.item()
             w_main = max(0.1, 1.0 - cfg.w_k1_kl - cfg.w_k2_aux)
             l_kl = w_main * l_kl_final + cfg.w_k2_aux * l_kl2 + cfg.w_k1_kl * l_kl1
         else:
             l_kl = (1.0 - cfg.w_k2_aux) * l_kl_final + cfg.w_k2_aux * l_kl2
     elif K_roll == 2 and cfg.w_k1_kl > 0.0 and z_k1 is not None:
-        l_kl1 = _chunked_kl_loss(
-            wrapper.model.lm_head, z_k1, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
-        )
+        l_kl1 = _compute_k1_loss(z_k1)
         kl1_val = l_kl1.item()
         l_kl = (1.0 - cfg.w_k1_kl) * l_kl_final + cfg.w_k1_kl * l_kl1
 
@@ -255,8 +332,13 @@ def empirical_lipschitz(
     z_T, _ = wrapper.teacher_forward(input_ids)
     wrapper.toggle["student"] = True
     x = wrapper.base.embed_tokens(input_ids)
-    _, z = wrapper.extract_kv_star_and_step(z_T, x, pos)
-    kv_star, z = wrapper.extract_kv_star_and_step(z, x, pos)
+    if wrapper.kv_commit_loop == 0:
+        z_init = wrapper.init_state(x)
+        kv_star, z = wrapper.extract_kv_star_and_step(z_init, x, pos)
+        z = wrapper.deq_step(z, x, pos, kv_star=kv_star)
+    else:
+        _, z = wrapper.extract_kv_star_and_step(z_T, x, pos)
+        kv_star, z = wrapper.extract_kv_star_and_step(z, x, pos)
 
     z0 = wrapper.deq_step(z, x, pos, kv_star=kv_star)
     ratios = []

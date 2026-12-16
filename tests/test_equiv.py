@@ -7,7 +7,13 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 
-from nanbeige_deq.losses import SpringLossConfig, chunked_jsd_kl_loss, compute_spring_losses, empirical_lipschitz
+from nanbeige_deq.losses import (
+    SpringLossConfig,
+    chunked_gated_k1_loss,
+    chunked_jsd_kl_loss,
+    compute_spring_losses,
+    empirical_lipschitz,
+)
 from nanbeige_deq.model import DEQWrapper
 
 
@@ -311,3 +317,91 @@ def test_kv_commit_loop_roundtrip_and_chunked_jsd():
         assert z_s.grad is not None and z_s.grad[:, :4].abs().sum().item() == 0.0
         assert z_s.grad[:, 4:].abs().sum().item() > 0.0
         z_s.grad = None
+
+
+def test_kv_commit_loop_0_exact_equivalence_and_adaptive_early_exit():
+    """
+    With kv_commit_loop=0 (KV(z_0) committed on Loop 0):
+      1. Sequential AR across K=1, K=2, K=3, K=4, and dynamic per-token K∈{1,2,3,4} share the EXACT same KV(z_0)!
+      2. Parallel training (k=0 causal kv_star=None, k>=1 kv_star=KV(z_0)) matches sequential AR bit-for-bit (<1e-5)!
+      3. Adaptive zero-router early exit (ar_forward_adaptive) exits cleanly at K=1 without corrupting KV cache!
+      4. Confidence-gated K=1 loss supervises easy tokens + anti-overconfidence hinge on hard tokens!
+    """
+    import copy
+
+    torch.manual_seed(11)
+    s = TinyNanbeige()
+    t = copy.deepcopy(s)
+    w = DEQWrapper(s, mode="full", teacher_model=t, use_init_proj=True, kv_commit_loop=0)
+    nn.init.normal_(w.u_proj.weight, std=0.05)
+    nn.init.normal_(w.init_proj.weight, std=0.05)
+
+    ids = torch.randint(0, 64, (1, 8))
+    pos = torch.arange(8).unsqueeze(0)
+    x = w.base.embed_tokens(ids)
+
+    with torch.no_grad():
+        caches = {}
+        outs = {}
+        for tag, k_seq in [
+            ("K1", [1] * 8),
+            ("K2", [2] * 8),
+            ("K3", [3] * 8),
+            ("K4", [4] * 8),
+            ("dyn", [1, 2, 1, 3, 2, 1, 4, 2]),
+        ]:
+            kv_c: dict = {}
+            zs = []
+            for idx_t, kt in enumerate(k_seq):
+                zt, _ = w.ar_step_token(ids[:, idx_t : idx_t + 1], idx_t, kv_c, K=kt)
+                zs.append(zt)
+            caches[tag] = kv_c
+            outs[tag] = torch.cat(zs, dim=1)
+
+        # 1. Exact KV identity across K=1, 2, 3, 4 and dynamic early-exit mix!
+        for tag in ("K2", "K3", "K4", "dyn"):
+            for l_idx in caches["K1"]:
+                k_ref, v_ref = caches["K1"][l_idx]
+                k_cur, v_cur = caches[tag][l_idx]
+                assert (k_ref - k_cur).abs().max().item() < 1e-6, f"{tag} K mismatch at layer {l_idx}"
+                assert (v_ref - v_cur).abs().max().item() < 1e-6, f"{tag} V mismatch at layer {l_idx}"
+
+        # Dynamic K output matches K=1/2/3/4 on each respective token position!
+        for idx_t, kt in enumerate([1, 2, 1, 3, 2, 1, 4, 2]):
+            assert (outs["dyn"][:, idx_t] - outs[f"K{kt}"][:, idx_t]).abs().max().item() < 1e-6
+
+        # 2. Exact parallel vs sequential AR match for K=1, 2, 3, 4!
+        z0 = w.init_state(x)
+        kv0 = w.extract_kv_star(z0, pos)
+        z = z0
+        for k in range(1, 5):
+            z = w.deq_step(z, x, pos, kv_star=None if k == 1 else kv0)
+            diff = (z - outs[f"K{k}"]).abs().max().item()
+            assert diff < 1e-5, f"kv_commit_loop=0 parallel vs AR mismatch at K={k}: {diff}"
+
+        # 3. Adaptive early exit: exit_conf=0.01 exits 100% at K=1 (exact K1 match), exit_conf=0.9999 runs 100% K=2
+        z_ad1, avg_k1, er1 = w.ar_forward_adaptive(ids, K_max=2, exit_conf=0.001)
+        assert avg_k1 == 1.0 and er1 == 1.0 and (z_ad1 - outs["K1"]).abs().max().item() < 1e-6
+        z_ad2, avg_k2, er2 = w.ar_forward_adaptive(ids, K_max=2, exit_conf=0.9999)
+        assert avg_k2 == 2.0 and er2 == 0.0 and (z_ad2 - outs["K2"]).abs().max().item() < 1e-6
+
+    # 4. Confidence-gated K=1 loss + full compute_spring_losses backprop with kv_commit_loop=0
+    cfg = SpringLossConfig(
+        ckpt_mode="none",
+        k_choices=(2, 3),
+        w_k1_kl=0.25,
+        k1_conf_thresh=0.05,
+        k1_hard_cap=0.55,
+        w_k1_hard_cap=0.5,
+        kl_chunk_tokens=4,
+    )
+    loss, m = compute_spring_losses(w, ids, cfg, ar_kv_prob=1.0)
+    loss.backward()
+    assert loss.item() > 0.0 and m["kl1"] > 0.0
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())
+
+    # Verify hard-token hinge produces zero gradient when student max_p <= hard_cap
+    z_flat = torch.zeros(1, 4, 32, requires_grad=True)
+    lg_t_hard = torch.zeros(1, 4, 64)  # uniform teacher (max_p = 1/64 < 0.85 -> all hard)
+    lk_zero, efrac = chunked_gated_k1_loss(w.model.lm_head, z_flat, lg_t_hard, conf_thresh=0.85, hard_cap=0.55)
+    assert efrac == 0.0 and lk_zero.item() == 0.0

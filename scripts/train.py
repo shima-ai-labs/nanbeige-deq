@@ -113,6 +113,9 @@ def main() -> None:
     ap.add_argument("--w-drift", type=float, default=0.08)
     ap.add_argument("--w-spring", type=float, default=0.25)
     ap.add_argument("--w-k1-kl", type=float, default=0.0, help="Anytime-depth K=1 KL weight")
+    ap.add_argument("--k1-conf-thresh", type=float, default=0.0, help="If >0, gate K=1 KL to easy tokens with teacher max_prob >= thresh")
+    ap.add_argument("--k1-hard-cap", type=float, default=0.55, help="Anti-overconfidence cap for student K=1 max_prob on hard tokens")
+    ap.add_argument("--w-k1-hard-cap", type=float, default=0.5, help="Weight of anti-overconfidence hinge inside gated K=1 loss")
     ap.add_argument("--w-k2-aux", type=float, default=0.25, help="Aux K=2 KL weight when K_roll >= 3")
     ap.add_argument("--w-z12", type=float, default=0.0, help="Gentle ||z_1 - stopgrad(z_2)||^2 manifold pull")
     ap.add_argument("--k-choices", default="2,3", help="Comma-separated unroll depths sampled per microbatch")
@@ -262,6 +265,9 @@ def main() -> None:
         w_drift=args.w_drift,
         w_spring=args.w_spring,
         w_k1_kl=args.w_k1_kl,
+        k1_conf_thresh=args.k1_conf_thresh,
+        k1_hard_cap=args.k1_hard_cap,
+        w_k1_hard_cap=args.w_k1_hard_cap,
         w_k2_aux=args.w_k2_aux,
         w_z12=args.w_z12,
         spring_sigma=args.spring_sigma,
@@ -424,9 +430,38 @@ def main() -> None:
             if 1 in ar_quick["ar_depths"]:
                 ar1 = ar_quick["ar_depths"][1]
                 k1_str = f"K=1: PPL={ar1['ppl']:.1f} KL={ar1['kl']:.2f} | "
+            adapt_info = None
+            adapt_str = ""
+            if wrapper.kv_commit_loop == 0 and args.w_k1_kl > 0.0:
+                tau = args.k1_conf_thresh if args.k1_conf_thresh > 0.0 else 0.85
+                ad_nlls, ad_kls, ad_t1, ad_ex, ad_ak = [], [], [], [], []
+                with torch.no_grad(), amp_ctx():
+                    for ch in val_chunks[:2]:
+                        ch = ch[:, :128].to("cuda")
+                        _, lg_T = wrapper.teacher_forward(ch)
+                        p_T = torch.nn.functional.softmax(lg_T[0, :-1].float(), dim=-1)
+                        h_ad, ak, ex = wrapper.ar_forward_adaptive(ch, K_max=2, exit_conf=tau)
+                        lg_ad = wrapper.model.lm_head(h_ad).float()
+                        ad_nlls.append(torch.nn.functional.cross_entropy(lg_ad[0, :-1], ch[0, 1:]).item())
+                        ad_kls.append(torch.nn.functional.kl_div(torch.nn.functional.log_softmax(lg_ad[0, :-1], dim=-1), p_T, reduction="batchmean").item())
+                        ad_t1.append((lg_ad[0, :-1].argmax(-1) == lg_T[0, :-1].argmax(-1)).float().mean().item())
+                        ad_ex.append(ex)
+                        ad_ak.append(ak)
+                adapt_info = {
+                    "tau": tau,
+                    "ppl": math.exp(sum(ad_nlls) / len(ad_nlls)),
+                    "kl": sum(ad_kls) / len(ad_kls),
+                    "top1_agree": sum(ad_t1) / len(ad_t1),
+                    "exit_rate": sum(ad_ex) / len(ad_ex),
+                    "avg_k": sum(ad_ak) / len(ad_ak),
+                }
+                adapt_str = (
+                    f" | ADAPT@{tau:.2f}: PPL={adapt_info['ppl']:.1f} KL={adapt_info['kl']:.3f} "
+                    f"top1={100*adapt_info['top1_agree']:.1f}% exit={100*adapt_info['exit_rate']:.1f}% avgK={adapt_info['avg_k']:.2f}"
+                )
             summary = (
                 f"AR22 {k1_str}K=2: PPL={ar2['ppl']:.1f} KL={ar2['kl']:.3f} top1={100*ar2['top1_agree']:.1f}% | "
-                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} top1={100*ar3['top1_agree']:.1f}% d={ar3['last_rel_diff']:.3f} | lip={ar_quick['lipschitz']:.3f}"
+                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} top1={100*ar3['top1_agree']:.1f}% d={ar3['last_rel_diff']:.3f} | lip={ar_quick['lipschitz']:.3f}{adapt_str}"
             )
             print(f"[EVAL step {step}] beta={b_mean:.3f} | {summary}", flush=True)
             log_metric({
@@ -436,6 +471,7 @@ def main() -> None:
                 "depths": {str(k): v for k, v in pe.items()},
                 "ar": {str(k): v for k, v in ar_quick["ar_depths"].items()},
                 "lipschitz": ar_quick["lipschitz"],
+                **({"adaptive": adapt_info} if adapt_info is not None else {}),
             })
             maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl", private=hf_private)
 

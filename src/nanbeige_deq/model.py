@@ -464,6 +464,93 @@ class DEQWrapper(nn.Module):
         return z, rel_diff
 
     @torch.no_grad()
+    def ar_step_token_adaptive(
+        self,
+        tok_t: torch.Tensor,
+        pos_val: int,
+        kv_cache: dict[int, tuple[torch.Tensor, torch.Tensor]],
+        K_max: int = 2,
+        exit_conf: float = 0.85,
+    ) -> tuple[torch.Tensor, int, float]:
+        """
+        Zero-router adaptive early-exit AR step (requires kv_commit_loop == 0):
+          - Runs Loop 0 and commits KV(z_0) into kv_cache.
+          - Checks intrinsic confidence max(softmax(lm_head(z_1))) >= exit_conf.
+          - If confident, exits immediately at K=1 (2x fewer FLOPs, KV already committed!).
+          - Otherwise continues loops 1..K_max-1 reading the committed KV(z_0).
+        Returns (z_out, k_used, k1_conf).
+        """
+        self.toggle["student"] = True
+        bsz = tok_t.shape[0]
+        device = tok_t.device
+        pos = torch.full((bsz, 1), pos_val, device=device, dtype=torch.long)
+        x = self.base.embed_tokens(tok_t)
+        ux = self.u_proj(x.float()).to(x.dtype)
+        beta = torch.sigmoid(self.beta_logit).to(x.dtype).view(1, 1, -1)
+
+        z = self.init_state(x)
+        commit_idx = self.resolve_commit_loop(K_max)
+        past_kv = dict(kv_cache)
+        k1_conf = 0.0
+        k_used = K_max
+
+        for loop_idx in range(K_max):
+            commit = loop_idx == commit_idx
+            h = z
+            for l_idx, layer in enumerate(self.base.layers):
+                residual = h
+                hn = layer.input_layernorm(h)
+                attn = layer.self_attn
+                q = attn.q_proj(hn).view(bsz, 1, attn.num_heads, attn.head_dim).transpose(1, 2)
+                k = attn.k_proj(hn).view(bsz, 1, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+                v = attn.v_proj(hn).view(bsz, 1, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+                cos, sin = attn.rotary_emb(v, pos)
+                q, k = apply_rope(q, k, cos, sin)
+                if l_idx in past_kv:
+                    pk, pv = past_kv[l_idx]
+                    ka = torch.cat([pk, k], dim=-2)
+                    va = torch.cat([pv, v], dim=-2)
+                else:
+                    ka, va = k, v
+                if commit:
+                    kv_cache[l_idx] = (ka, va)
+                kr = repeat_kv(ka, attn.num_key_value_groups)
+                vr = repeat_kv(va, attn.num_key_value_groups)
+                out = F.scaled_dot_product_attention(q, kr, vr, is_causal=False)
+                out = out.transpose(1, 2).contiguous().view(bsz, 1, attn.num_heads * attn.head_dim)
+                h = residual + attn.o_proj(out)
+                h = h + layer.mlp(layer.post_attention_layernorm(h))
+            z = (1.0 - beta) * z + beta * self.base.norm(h + ux)
+
+            if loop_idx == 0 and self.kv_commit_loop == 0 and K_max > 1 and exit_conf > 0.0:
+                lg1 = self.model.lm_head(z).float()
+                conf_t = F.softmax(lg1, dim=-1).max(dim=-1).values
+                k1_conf = float(conf_t.min().item())
+                if k1_conf >= exit_conf:
+                    k_used = 1
+                    break
+
+        return z, k_used, k1_conf
+
+    @torch.no_grad()
+    def ar_forward_adaptive(
+        self, input_ids: torch.Tensor, K_max: int = 2, exit_conf: float = 0.85
+    ) -> tuple[torch.Tensor, float, float]:
+        """Exact sequential AR forward with intrinsic confidence early exit. Returns (z, avg_k, k1_exit_rate)."""
+        kv_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        outs: list[torch.Tensor] = []
+        ks: list[int] = []
+        for t in range(input_ids.shape[1]):
+            z, ku, _ = self.ar_step_token_adaptive(
+                input_ids[:, t : t + 1], t, kv_cache, K_max=K_max, exit_conf=exit_conf
+            )
+            outs.append(z)
+            ks.append(ku)
+        avg_k = sum(ks) / max(1, len(ks))
+        exit_rate = sum(1 for k in ks if k == 1) / max(1, len(ks))
+        return torch.cat(outs, dim=1), avg_k, exit_rate
+
+    @torch.no_grad()
     def ar_forward(self, input_ids: torch.Tensor, K: int = 2) -> tuple[torch.Tensor, float]:
         """Exact sequential autoregressive forward with 22-layer O(1) KV cache."""
         kv_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
