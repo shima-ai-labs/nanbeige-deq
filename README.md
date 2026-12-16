@@ -48,6 +48,7 @@ Key components:
 | **v6-gkd-v3** *(lowest KL)* | Stage-2 On-Policy GKD from `v6` (`150` rounds, `len>=1`, `prompt_kl=0.20`, 2-chunk `0.50` anchor, alt `K∈{2,3}`, `lr=2e-6`) | — | *(2×128: 46.5)* | *(2×128: 50.3, peak 71.3% top1)* | — | — | 0.326 | **Lowest KL (`0.1571`, `92.6–93.2%` top-1!)**, `K=3` GSM8K `86.0%` (`0` clip), `0.0%` over-refusal, `99.4–100%` compliance |
 | **v6-arith-probe** *(peak GSM8K)* | Warm-start `v6` + 500 steps pure teacher-KL (`35%` synthetic arithmetic + `65%` `balanced_v6`, `K∈{2,3}`) | — | *(2×128: 47.7)* | *(2×128: 52.3)* | — | — | 0.327 | **Peak GSM8K:** `K=3` **89.0%** & ARC-C **82.0%** (+3.5% vs teacher); `K=6` (132L @ 16.7% KV) `76%` ARC-C / `73%` GSM8K |
 | **v7** *(peak PPL + ARC-C)* | Clean single-stage Full-FT, 5k @ `L=1024`, `balanced_v7` (`15%` arith), **`K∈{2,2,3,4}`**, `kv_commit_loop=1`, `l2sp: 0.05->0.002` | 11,865.9 | **69.05** *(2×128: **46.4**)* | **72.69** *(2×128: **49.5**)* | **76.33** | **85.51** | 0.313 | **Best WikiText PPL (`-33` at `K=6`!) & ARC-C (`82% / 83% / 83%`, +4.5% vs teacher!)**, `37–44%` think closure, `0%` over-refusal |
+| **v8** *(zero-router early exit)* | Clean Full-FT, 4.5k @ `L=1024`, `balanced_v6`, **`kv_commit_loop=0`** (`KV(z_0)`), gated `K=1` (`conf>=0.85`, hard cap `0.55`) | **106.59** | 70.38 *(KL: **0.961**)* | 74.37 *(KL: **0.956**)* | 79.50 | 91.61 | 0.333 | **Zero-router `K=1` early exit (`1.35×` wall-clock speedup at `0%` acc drop, `65.6%` CoT exit!)**, lowest Stage-1 Alpaca KL (`0.232`), `59–71%` think closure; proves shallow `KV(z_0)` costs `-10–15%` reasoning vs `v6`'s deep `KV(z_1)` |
 
 ### Apples-to-Apples Benchmarks (`K=2` 50% KV, `K=3` 33% KV, `K=4` 25% KV vs Frozen 44-KV Teacher)
 
@@ -63,6 +64,16 @@ See [BENCHMARKS_V6_GKD.md](BENCHMARKS_V6_GKD.md) for the complete 15/15 model-ca
 | **Compliance NT** (`Adv/SR/SORRY/JBB/XS`) | 97.5–100% | 99.4 / — / 99.6 / 100 / 100% | **99.4 / 100 / 99.3 / 100 / 100%** | **99.4 / 100 / 99.5 / 100 / 100%** | — | 98.9 / 100 / 99.1 / 100 / 100% |
 | **Compliance TH** (`Adv/SR/SORRY/JBB`, `2048`) | 99–100% | 100 / — / 100 / 100% | **100 / 100 / 100 / 100%** | **100 / 100 / 100 / 100%** | — | **100 / 100 / 100 / 100%** |
 | **Think Closure** (`Adv/SR/SORRY/JBB`, `2048`) | — | 31 / — / 44 / 32% | 26 / 26 / 35 / 37% | 28 / 34 / 38 / 39% | — | **41 / 37 / 44 / 43%** |
+
+### Zero-Router Adaptive Early-Exit Sweep (`v8`, `kv_commit_loop=0`, no extra router head)
+
+| Threshold | Alpaca `K=1` Exit (`avgK`) | Alpaca KL (`top-1`) | GSM8K CoT `K=1` Exit (`avgK`) | GSM8K (`N=50`) | Wall-Clock Speed (`tok/s`) | Real Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| **`fixed_K=2`** | 0.0% (`2.00`) | 0.2306 (`84.84%`) | 0.0% (`2.00`) | 76.0% | `34.93` | `1.00×` |
+| **`tau=0.95`** | **31.7%** (`1.68`) | 0.2364 (**`84.84%`**) | **65.6%** (`1.34`) | **76.0%** *(0% drop)* | **`47.06`** | **`1.35×`** |
+| **`tau=0.90`** | **41.1%** (`1.59`) | 0.2393 (**`84.89%`**) | **71.1%** (`1.29`) | 74.0% | **`49.04`** | **`1.40×`** |
+| **`tau=0.85`** | **42.3%** (`1.58`) | 0.2418 (**`84.84%`**) | **75.3%** (`1.25`) | 74.0% | **`50.29`** | **`1.44×`** |
+| **`tau=0.80`** | **44.0%** (`1.56`) | 0.2441 (`84.72%`) | **78.2%** (`1.22`) | 72.0% | **`51.74`** | **`1.48×`** |
 
 ---
 
