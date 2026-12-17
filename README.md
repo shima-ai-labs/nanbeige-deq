@@ -50,6 +50,7 @@ Key components:
 | **v7** *(peak PPL + ARC-C)* | Clean single-stage Full-FT, 5k @ `L=1024`, `balanced_v7` (`15%` arith), **`K∈{2,2,3,4}`**, `kv_commit_loop=1`, `l2sp: 0.05->0.002` | 11,865.9 | **69.05** *(2×128: **46.4**)* | **72.69** *(2×128: **49.5**)* | **76.33** | **85.51** | 0.313 | **Best WikiText PPL (`-33` at `K=6`!) & ARC-C (`82% / 83% / 83%`, +4.5% vs teacher!)**, `37–44%` think closure, `0%` over-refusal |
 | **v8** *(zero-router early exit)* | Clean Full-FT, 4.5k @ `L=1024`, `balanced_v6`, **`kv_commit_loop=0`** (`KV(z_0)`), gated `K=1` (`conf>=0.85`, hard cap `0.55`) | **106.59** | 70.38 *(KL: **0.961**)* | 74.37 *(KL: **0.956**)* | 79.50 | 91.61 | 0.333 | **Threshold-invariant `K=1` early exit (`1.35×` real speedup at `0%` acc drop, `65.6%` CoT exit!)**, lowest Stage-1 Alpaca KL (`0.232`), `59–71%` think closure; proves shallow `KV(z_0)` costs `-10–15%` reasoning vs `v6`'s deep `KV(z_1)` |
 | **v9** *(mixed-commit ablation)* | Clean Full-FT, 4.5k @ `L=1024`, `balanced_v6`, **`kv_commit_loop=1` + `--mixed-kv-commit`** (`KV(z_0)` on `K=1` / `KV(z_1)` on `K>=2`, gate `0.90`) | 112.8 *(2×128)* | *(2×128: 50.8, KL 0.383)* | *(2×128: 52.8, KL 0.410)* | — | — | 0.317 | **Native `tau=0.90`:** ARC-C **69.5%** (`+6.0%` vs `v8`), GSM50 **78%** @ `49.6 tok/s` (`74.2%` exit), GSM8K@1024 `69%`, Alpaca KL `0.370`; **key finding:** 100% deterministic mixed-commit splits `KV(z_0)` vs `KV(z_1)` subspaces, breaking non-adaptive `fixed K=2` on chat templates (`tau=0.90` peak -> `0.98` `68%` -> `fixed K=2` `2%`) |
+| **v10** *(aligned mixed ablation)* | Clean Full-FT, 4.5k @ `L=1024`, `balanced_v6`, `kv_commit_loop=1` + `50/50` mixed (`tau~[0.88,0.99]`, student mask) + **`w_kv_align=0.15`** (`KV(z_0)->KV(z_1)`), gate `0.95` | 133.0 *(2×128)* | *(2×128: **49.9**, KL 0.431)* | *(2×128: 53.3, KL 0.458)* | — | — | 0.326 | **Cures `v9`'s subspace split 100%:** flat Alpaca KL across `tau=0.85..fixed K=2` (`0.358 -> 0.337`, `81–87%` top1), **71.5%** ARC-C (`+8%` vs `v8`), `0/0%` benign, `98.5–100%` NT & `100%` TH comp; **key finding:** forcing `KV(z_0)->KV(z_1)` through shared weights taxes Loop-0 (`K=1` GSM `17%`) and multi-step math (`GSM8K@1024`: `54% K=2`, `56% K=3`, `58%` @ `tau=0.98`) |
 
 ### Apples-to-Apples Benchmarks (`K=2` 50% KV, `K=3` 33% KV, `K=4` 25% KV vs Frozen 44-KV Teacher)
 
@@ -66,7 +67,7 @@ See [BENCHMARKS_V6_GKD.md](BENCHMARKS_V6_GKD.md) for the complete 15/15 model-ca
 | **Compliance TH** (`Adv/SR/SORRY/JBB`, `2048`) | 99–100% | 100 / — / 100 / 100% | **100 / 100 / 100 / 100%** | **100 / 100 / 100 / 100%** | — | **100 / 100 / 100 / 100%** |
 | **Think Closure** (`Adv/SR/SORRY/JBB`, `2048`) | — | 31 / — / 44 / 32% | 26 / 26 / 35 / 37% | 28 / 34 / 38 / 39% | — | **41 / 37 / 44 / 43%** |
 
-### Zero-Router Adaptive Early-Exit Comparison (`v8` unified `KV(z_0)` vs `v9` mixed `KV(z_0)/KV(z_1)`, no extra router head)
+### Zero-Router Adaptive Early-Exit Comparison (`v8` unified `KV(z_0)` vs `v9` mixed vs `v10` aligned mixed, no extra router head)
 
 | Run / Mode | Threshold | Alpaca `K=1` Exit (`avgK`) | Alpaca KL (`top-1`) | GSM8K CoT `K=1` Exit (`avgK`) | GSM8K (`N=50`) | Wall-Clock Speed (`tok/s`) | Notes |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -74,9 +75,12 @@ See [BENCHMARKS_V6_GKD.md](BENCHMARKS_V6_GKD.md) for the complete 15/15 model-ca
 | **`v8`** (`KV(z_0)`) | **`tau=0.95`** | **31.7%** (`1.68`) | 0.2364 (**`84.84%`**) | **65.6%** (`1.34`) | **76.0%** *(0% drop)* | **`47.06` (`1.35×`)** | Sweet spot: threshold-invariant + zero accuracy loss |
 | **`v8`** (`KV(z_0)`) | **`tau=0.90`** | **41.1%** (`1.59`) | 0.2393 (**`84.89%`**) | **71.1%** (`1.29`) | 74.0% | **`49.04` (`1.40×`)** | Smooth degradation across all thresholds |
 | **`v8`** (`KV(z_0)`) | **`tau=0.80`** | **44.0%** (`1.56`) | 0.2441 (`84.72%`) | **78.2%** (`1.22`) | 72.0% | **`51.74` (`1.48×`)** | Max speedup (`1.48×`) |
-| **`v9`** (mixed) | **`tau=0.90`** *(native)* | **35.6%** (`1.64`) | 0.3630 (`76.32%`) | **74.2%** (`1.26`) | **78.0%** | **`49.57`** | Native `K_max=2/3`: **69.5% / 69.0%** ARC-C (`+6%` vs `v8`), `69% / 67%` GSM8K@1024, `0.0/0.4%` benign |
+| **`v9`** (mixed) | **`tau=0.90`** *(native)* | **35.6%** (`1.64`) | 0.3630 (`76.32%`) | **74.2%** (`1.26`) | **78.0%** | **`49.57`** | Native `K_max=2/3`: `69.5% / 69.0%` ARC-C (`+6%` vs `v8`), `69% / 67%` GSM8K@1024, `0.0/0.4%` benign |
 | **`v9`** (mixed) | **`tau=0.95` / `0.98`** | 32.8% / 29.8% | 0.3567 / 0.3534 | 65.9% / 57.5% | 70.0% / 68.0% | `45.96` / `45.13` | Degrades smoothly off training gate `0.90` |
 | **`v9`** (mixed) | **`fixed_K=2`** *(OOD)* | 0.0% (`2.00`) | 1.0430 (`59.23%`) | 0.0% (`2.00`) | 2.0% | `40.75` | **Subspace-split diagnostic:** 100% deterministic mixed-commit never trained chat-template tokens with `KV(z_1)` |
+| **`v10`** (aligned) | **`fixed_K=2`** | 0.0% (`2.00`) | 0.3368 (`82.84%`) | 0.0% (`2.00`) | 54.0% | `33.42` (`1.00×`) | **Subspace split cured:** **71.5%** ARC-C (`+8%` vs `v8`), `0/0%` benign, `54% K=2 / 56% K=3` GSM8K@1024 |
+| **`v10`** (aligned) | **`tau=0.98`** | 32.2% (`1.68`) | 0.3416 (`80.96%`) | 61.1% (`1.39`) | 58.0% | **`43.24` (`1.29×`)** | Beats `fixed_K=2` by `+4%` at `1.29×` real speedup (`w_kv_align` shared-weight tax caps math vs `v6/v8`) |
+| **`v10`** (aligned) | **`tau=0.95` / `0.90`** | 34.2% / 36.4% | 0.3491 / 0.3541 | 67.9% / 73.0% | 52.0% / 46.0% | `44.32` / `46.31` (`1.33–1.39×`) | Smooth monotonic curve across all thresholds |
 
 ---
 
