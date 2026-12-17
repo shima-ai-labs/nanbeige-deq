@@ -22,6 +22,11 @@ class SpringLossConfig:
     k1_hard_cap: float = 0.55  # Anti-overconfidence hinge cap for student K=1 max_prob on hard tokens
     w_k1_hard_cap: float = 0.5  # Weight of anti-overconfidence hinge inside gated K=1 loss
     mixed_kv_commit: bool = False  # If True (with kv_commit_loop=1): easy tokens commit KV(z_0), hard tokens commit deep KV(z_1)
+    mixed_kv_prob: float = 1.0  # Prob of using mixed KV(z_0)/KV(z_1) vs pure KV(z_1) per microbatch (0.5 keeps fixed K=2/3 in-dist!)
+    mixed_tau_min: float = 0.0  # If >0 with mixed_tau_max>min, sample per-batch exit threshold tau ~ Uniform(min, max)
+    mixed_tau_max: float = 0.0
+    mixed_use_student_mask: bool = False  # In AR refinement, gate mixed KV using student Loop-0's own max_prob >= tau (exact inference match)
+    w_kv_align: float = 0.0  # Normalized relative-L2 alignment pulling Loop-0 KV(z_0) into deep KV(z_1).detach() subspace on easy tokens
     w_k2_aux: float = 0.25  # Auxiliary K=2 KL weight when K_roll >= 3
     w_z12: float = 0.0  # Gentle ||z_1 - stopgrad(z_2)||^2 pull to unify K=2 & K=3 KV manifolds
     spring_sigma: float = 0.20
@@ -174,6 +179,21 @@ def _teacher_easy_mask(logits_teacher: torch.Tensor, conf_thresh: float, chunk_t
     return out.view(bsz, seqlen)
 
 
+@torch.no_grad()
+def _student_easy_mask(
+    lm_head: torch.nn.Module, z: torch.Tensor, conf_thresh: float, chunk_tokens: int = 512
+) -> torch.Tensor:
+    """Compute [B, L] boolean mask where student max_prob(lm_head(z)) >= conf_thresh in memory-safe chunks."""
+    bsz, seqlen, hid = z.shape
+    flat = z.reshape(-1, hid)
+    out = torch.empty(flat.shape[0], dtype=torch.bool, device=z.device)
+    for s in range(0, flat.shape[0], chunk_tokens):
+        e = min(s + chunk_tokens, flat.shape[0])
+        lg = lm_head(flat[s:e]).float()
+        out[s:e] = F.softmax(lg, dim=-1).max(dim=-1).values >= conf_thresh
+    return out.view(bsz, seqlen)
+
+
 def compute_spring_losses(
     wrapper: DEQWrapper,
     input_ids: torch.Tensor,
@@ -186,9 +206,10 @@ def compute_spring_losses(
       2. Equilibrium KV*:
          - kv_commit_loop == 0: exact Loop-0 KV(z_0) commit
          - kv_commit_loop == 1 + mixed_kv_commit: easy tokens commit KV(z_0), hard tokens commit deep KV(z_1)
+           (with optional mixed_kv_prob < 1.0, random tau, student Loop-0 mask, and KV(z_0)->KV(z_1) alignment!)
          - kv_commit_loop == 1 (standard): all tokens commit deep KV(z_1)
       3. Randomized unroll K in cfg.k_choices from z_0 = init_state(x)
-      4. Chunked exact teacher KL + optional confidence-gated K=1 + hidden anchor + drift + restoring spring
+      4. Chunked exact teacher KL + optional confidence-gated K=1 + KV alignment + hidden anchor + drift + spring
     """
     bsz, seqlen = input_ids.shape
     pos = torch.arange(seqlen, device=input_ids.device).unsqueeze(0).expand(bsz, -1)
@@ -199,6 +220,9 @@ def compute_spring_losses(
     wrapper.toggle["student"] = True
     x = wrapper.base.embed_tokens(input_ids)
     z0_init = wrapper.init_state(x)
+    kv_1_ref: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    align_easy_m: torch.Tensor | None = None
+
     if wrapper.kv_commit_loop == 0:
         # Exact Loop-0 KV(z_0) commit: 1:1 identical between parallel training and sequential AR for all K>=1!
         with torch.no_grad():
@@ -207,44 +231,78 @@ def compute_spring_losses(
         with torch.no_grad():
             # Merged 1-pass kv_T + z_eq (saves a full 22-layer forward pass vs separate extract + step!)
             kv_T, z_eq = wrapper.extract_kv_star_and_step(z_T, x, pos)
-            use_mixed = cfg.mixed_kv_commit and wrapper.kv_commit_loop == 1 and cfg.k1_conf_thresh > 0.0
-            easy_m = _teacher_easy_mask(logits_T, cfg.k1_conf_thresh, cfg.kl_chunk_tokens)[:, None, :, None] if use_mixed else None
-            kv_0 = wrapper.extract_kv_star(z0_init.detach(), pos) if use_mixed else None
+            want_mixed_any = cfg.mixed_kv_commit and wrapper.kv_commit_loop == 1 and cfg.k1_conf_thresh > 0.0
+            do_mixed = want_mixed_any and (random.random() < cfg.mixed_kv_prob)
+            need_teacher_mask = do_mixed or (cfg.w_kv_align > 0.0 and cfg.k1_conf_thresh > 0.0)
+            tau_mb = (
+                random.uniform(cfg.mixed_tau_min, cfg.mixed_tau_max)
+                if (do_mixed and cfg.mixed_tau_max > cfg.mixed_tau_min > 0.0)
+                else cfg.k1_conf_thresh
+            )
+            teacher_easy_m = (
+                _teacher_easy_mask(logits_T, cfg.k1_conf_thresh, cfg.kl_chunk_tokens) if need_teacher_mask else None
+            )
 
             if ar_kv_prob > 0.0 and random.random() < ar_kv_prob:
-                # Match real AR decode: commit KV from z_{commit_idx} (or mixed KV(z_0)/KV(z_1) when mixed_kv_commit=True!)
+                # Match real AR decode: commit KV from z_{commit_idx} (or exact student-masked mixed KV(z_0)/KV(z_1))
                 commit_idx = wrapper.resolve_commit_loop(K_roll)
-                kv_seed = (
-                    [(torch.where(easy_m, k0, kt), torch.where(easy_m, v0, vt)) for (k0, v0), (kt, vt) in zip(kv_0, kv_T)]
-                    if use_mixed
-                    else kv_T
-                )
-                n_passes = 1 + (cfg.ar_kv_refine_steps if wrapper.kv_commit_loop >= 0 else 0)
-                for _ in range(n_passes):
-                    z_prev = z0_init.detach()
-                    for _ in range(commit_idx):
-                        z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_seed, ckpt_mode="none")
-                    kv_1 = wrapper.extract_kv_star(z_prev, pos)
-                    kv_seed = (
-                        [(torch.where(easy_m, k0, k1), torch.where(easy_m, v0, v1)) for (k0, v0), (k1, v1) in zip(kv_0, kv_1)]
-                        if use_mixed
-                        else kv_1
-                    )
-                kv_star = kv_seed
+                if do_mixed and commit_idx == 1:
+                    kv_0_init = wrapper.extract_kv_star(z0_init.detach(), pos)
+                    em4 = teacher_easy_m[:, None, :, None]
+                    kv_seed = [(torch.where(em4, k0, kt), torch.where(em4, v0, vt)) for (k0, v0), (kt, vt) in zip(kv_0_init, kv_T)]
+                    cur_easy = teacher_easy_m
+                    kv_1 = kv_T
+                    n_passes = 1 + cfg.ar_kv_refine_steps
+                    for _ in range(n_passes):
+                        # Exact 22-layer Loop-0 pass attending to kv_seed -> produces BOTH z_1 AND exact loop0_kv!
+                        z_1_p, kv_loop0 = wrapper.step_and_extract_kv(z0_init.detach(), x, pos, kv_star=kv_seed)
+                        # Exact 22-layer Loop-1 pass attending to kv_seed -> produces exact loop1_kv!
+                        _, kv_1 = wrapper.step_and_extract_kv(z_1_p, x, pos, kv_star=kv_seed)
+                        if cfg.mixed_use_student_mask:
+                            cur_easy = _student_easy_mask(wrapper.model.lm_head, z_1_p, tau_mb, cfg.kl_chunk_tokens)
+                        else:
+                            cur_easy = teacher_easy_m
+                        em4 = cur_easy[:, None, :, None]
+                        kv_seed = [(torch.where(em4, k0, k1), torch.where(em4, v0, v1)) for (k0, v0), (k1, v1) in zip(kv_loop0, kv_1)]
+                    kv_star = kv_seed
+                    kv_1_ref = kv_1
+                    align_easy_m = (teacher_easy_m | cur_easy) if (teacher_easy_m is not None and cur_easy is not None) else teacher_easy_m
+                else:
+                    kv_seed = kv_T
+                    kv_1 = kv_T
+                    n_passes = 1 + (cfg.ar_kv_refine_steps if wrapper.kv_commit_loop >= 0 else 0)
+                    for _ in range(n_passes):
+                        z_prev = z0_init.detach()
+                        for _ in range(commit_idx):
+                            z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_seed, ckpt_mode="none")
+                        kv_1 = wrapper.extract_kv_star(z_prev, pos)
+                        kv_seed = kv_1
+                    kv_star = kv_seed
+                    kv_1_ref = kv_1
+                    align_easy_m = teacher_easy_m
             else:
                 kv_eq = wrapper.extract_kv_star(z_eq, pos)
-                kv_star = (
-                    [(torch.where(easy_m, k0, ke), torch.where(easy_m, v0, ve)) for (k0, v0), (ke, ve) in zip(kv_0, kv_eq)]
-                    if use_mixed
-                    else kv_eq
-                )
+                if do_mixed:
+                    kv_0 = wrapper.extract_kv_star(z0_init.detach(), pos)
+                    em4 = teacher_easy_m[:, None, :, None]
+                    kv_star = [(torch.where(em4, k0, ke), torch.where(em4, v0, ve)) for (k0, v0), (ke, ve) in zip(kv_0, kv_eq)]
+                else:
+                    kv_star = kv_eq
+                kv_1_ref = kv_eq
+                align_easy_m = teacher_easy_m
 
     z = z0_init
     z_k1 = None
     z_k2 = None
+    l_kv_align = z.new_zeros((), dtype=torch.float32)
     for k in range(K_roll):
         step_kv = None if (wrapper.kv_commit_loop == 0 and k == 0) else kv_star
-        z = wrapper.deq_step(z, x, pos, kv_star=step_kv, ckpt_mode=cfg.ckpt_mode)
+        if k == 0 and cfg.w_kv_align > 0.0 and kv_1_ref is not None and align_easy_m is not None:
+            z, l_kv_align = wrapper.deq_step_with_kv_align(
+                z, x, pos, kv_star=step_kv, kv_align_targets=kv_1_ref, kv_align_mask=align_easy_m, ckpt_mode=cfg.ckpt_mode
+            )
+        else:
+            z = wrapper.deq_step(z, x, pos, kv_star=step_kv, ckpt_mode=cfg.ckpt_mode)
         if k == 0:
             z_k1 = z
         elif k == 1:
@@ -336,11 +394,13 @@ def compute_spring_losses(
         + cfg.w_drift * l_drift
         + cfg.w_spring * l_spring
         + cfg.w_z12 * l_z12
+        + cfg.w_kv_align * l_kv_align
     )
     metrics = {
         "loss": total.item(),
         "kl": l_kl.item(),
         "kl1": kl1_val,
+        "kv_align": l_kv_align.item(),
         "hid": l_hid.item(),
         "drift": l_drift.item(),
         "spring": l_spring.item(),

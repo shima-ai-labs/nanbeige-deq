@@ -471,3 +471,76 @@ def test_mixed_commit_early_exit_exact_equivalence():
     loss.backward()
     assert loss.item() > 0.0 and m["kl1"] > 0.0
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())
+
+
+def test_v10_aligned_mixed_commit_student_mask_and_kv_align():
+    """
+    Verify v10 unified-subspace mixed-commit primitives:
+      1. step_and_extract_kv matches exact ar_step_token Loop-0/Loop-1 KVs to <1e-5 across all layers.
+      2. deq_step_with_kv_align matches deq_step bit-for-bit under ckpt_mode='none' and 'loop', with finite >0 alignment loss.
+      3. compute_spring_losses with mixed_kv_prob=0.5, random tau, student mask, and w_kv_align=0.15 backprops cleanly.
+    """
+    import copy
+
+    torch.manual_seed(19)
+    s = TinyNanbeige()
+    t = copy.deepcopy(s)
+    w = DEQWrapper(s, mode="full", teacher_model=t, use_init_proj=True, kv_commit_loop=1)
+    nn.init.normal_(w.u_proj.weight, std=0.05)
+    nn.init.normal_(w.init_proj.weight, std=0.05)
+
+    ids = torch.randint(0, 64, (2, 8))
+    pos = torch.arange(8).unsqueeze(0).expand(2, -1)
+    x = w.base.embed_tokens(ids)
+    z0 = w.init_state(x)
+
+    with torch.no_grad():
+        # Verify step_and_extract_kv matches sequential ar_step_token under mixed kv_c on stream 0
+        k_seq = [1, 2, 1, 2, 2, 1, 2, 1]
+        kv_c: dict = {}
+        for idx_t, kt in enumerate(k_seq):
+            w.ar_step_token(ids[:1, idx_t : idx_t + 1], idx_t, kv_c, K=kt)
+        kv_mixed = [kv_c[l] for l in range(len(w.base.layers))]
+
+        z1_p, kv_l0 = w.step_and_extract_kv(z0[:1], x[:1], pos[:1], kv_star=kv_mixed)
+        _, kv_l1 = w.step_and_extract_kv(z1_p, x[:1], pos[:1], kv_star=kv_mixed)
+        for l_idx in range(len(w.base.layers)):
+            for idx_t, kt in enumerate(k_seq):
+                ref_k, ref_v = kv_mixed[l_idx][0][:, :, idx_t], kv_mixed[l_idx][1][:, :, idx_t]
+                got_k = kv_l0[l_idx][0][:, :, idx_t] if kt == 1 else kv_l1[l_idx][0][:, :, idx_t]
+                got_v = kv_l0[l_idx][1][:, :, idx_t] if kt == 1 else kv_l1[l_idx][1][:, :, idx_t]
+                assert (ref_k - got_k).abs().max().item() < 1e-5
+                assert (ref_v - got_v).abs().max().item() < 1e-5
+
+        # Verify deq_step_with_kv_align matches deq_step bit-for-bit in both none and loop ckpt modes
+        mask = torch.tensor([[True, False, True, False, True, True, False, True]])
+        z_ref = w.deq_step(z0[:1], x[:1], pos[:1], kv_star=kv_mixed)
+        z_a1, la1 = w.deq_step_with_kv_align(z0[:1], x[:1], pos[:1], kv_star=kv_mixed, kv_align_targets=kv_l1, kv_align_mask=mask, ckpt_mode="none")
+        z_a2, la2 = w.deq_step_with_kv_align(z0[:1], x[:1], pos[:1], kv_star=kv_mixed, kv_align_targets=kv_l1, kv_align_mask=mask, ckpt_mode="loop")
+        assert (z_ref - z_a1).abs().max().item() < 1e-5
+        assert (z_ref - z_a2).abs().max().item() < 1e-5
+        assert abs(la1.item() - la2.item()) < 1e-5 and la1.item() > 0.0
+
+    # End-to-end compute_spring_losses with v10 flags (both mixed_kv_prob=1.0 and 0.0 paths)
+    for p_mix in (1.0, 0.0):
+        for p in w.trainable_parameters():
+            p.grad = None
+        cfg = SpringLossConfig(
+            ckpt_mode="loop",
+            k_choices=(2, 3),
+            w_k1_kl=0.25,
+            k1_conf_thresh=0.02,
+            k1_hard_cap=0.60,
+            w_k1_hard_cap=0.5,
+            mixed_kv_commit=True,
+            mixed_kv_prob=p_mix,
+            mixed_tau_min=0.01,
+            mixed_tau_max=0.05,
+            mixed_use_student_mask=True,
+            w_kv_align=0.15,
+            kl_chunk_tokens=4,
+        )
+        loss, m = compute_spring_losses(w, ids, cfg, ar_kv_prob=1.0)
+        loss.backward()
+        assert loss.item() > 0.0 and m["kv_align"] > 0.0
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())

@@ -117,6 +117,11 @@ def main() -> None:
     ap.add_argument("--k1-hard-cap", type=float, default=0.55, help="Anti-overconfidence cap for student K=1 max_prob on hard tokens")
     ap.add_argument("--w-k1-hard-cap", type=float, default=0.5, help="Weight of anti-overconfidence hinge inside gated K=1 loss")
     ap.add_argument("--mixed-kv-commit", action="store_true", help="Mixed-commit early exit (kv_commit_loop=1): easy tokens commit KV(z_0), hard tokens commit deep KV(z_1)")
+    ap.add_argument("--mixed-kv-prob", type=float, default=1.0, help="Prob of mixed KV(z_0)/KV(z_1) vs pure KV(z_1) per microbatch (e.g. 0.5)")
+    ap.add_argument("--mixed-tau-min", type=float, default=0.0, help="Min sampled exit threshold tau for mixed batches (e.g. 0.88)")
+    ap.add_argument("--mixed-tau-max", type=float, default=0.0, help="Max sampled exit threshold tau for mixed batches (e.g. 0.99)")
+    ap.add_argument("--mixed-use-student-mask", action="store_true", help="Use student Loop-0 max_prob >= tau mask in mixed AR refinement")
+    ap.add_argument("--w-kv-align", type=float, default=0.0, help="Relative-L2 alignment pulling easy-token KV(z_0) into deep KV(z_1) subspace")
     ap.add_argument("--w-k2-aux", type=float, default=0.25, help="Aux K=2 KL weight when K_roll >= 3")
     ap.add_argument("--w-z12", type=float, default=0.0, help="Gentle ||z_1 - stopgrad(z_2)||^2 manifold pull")
     ap.add_argument("--k-choices", default="2,3", help="Comma-separated unroll depths sampled per microbatch")
@@ -270,6 +275,11 @@ def main() -> None:
         k1_hard_cap=args.k1_hard_cap,
         w_k1_hard_cap=args.w_k1_hard_cap,
         mixed_kv_commit=args.mixed_kv_commit,
+        mixed_kv_prob=args.mixed_kv_prob,
+        mixed_tau_min=args.mixed_tau_min,
+        mixed_tau_max=args.mixed_tau_max,
+        mixed_use_student_mask=args.mixed_use_student_mask,
+        w_kv_align=args.w_kv_align,
         w_k2_aux=args.w_k2_aux,
         w_z12=args.w_z12,
         spring_sigma=args.spring_sigma,
@@ -320,7 +330,7 @@ def main() -> None:
             st = int(record.get("step", 0))
             flat: dict[str, float] = {}
             if record.get("type") == "step":
-                for k in ("loss", "kl", "kl1", "hid", "drift", "spring", "spring_ratio", "grad_norm", "lr", "tok_s", "vram_gb", "beta_mean", "ar_kv_p"):
+                for k in ("loss", "kl", "kl1", "kv_align", "hid", "drift", "spring", "spring_ratio", "grad_norm", "lr", "tok_s", "vram_gb", "beta_mean", "ar_kv_p"):
                     if k in record and isinstance(record[k], (int, float)):
                         flat[f"train/{k}"] = float(record[k])
             elif record.get("type") == "eval":

@@ -355,6 +355,108 @@ class DEQWrapper(nn.Module):
         z_next = (1.0 - beta) * z_in + beta * cand
         return kv_star, z_next
 
+    @torch.no_grad()
+    def step_and_extract_kv(
+        self,
+        z_in: torch.Tensor,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        kv_star: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+        """Run one DEQ step attending to kv_star AND capture the exact (K, V) produced at each layer."""
+        h = z_in
+        kv_out: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for i, layer in enumerate(self.base.layers):
+            residual = h
+            hn = layer.input_layernorm(h)
+            attn = layer.self_attn
+            bsz, seqlen, _ = hn.shape
+            q = attn.q_proj(hn).view(bsz, seqlen, attn.num_heads, attn.head_dim).transpose(1, 2)
+            k = attn.k_proj(hn).view(bsz, seqlen, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+            v = attn.v_proj(hn).view(bsz, seqlen, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+            cos, sin = attn.rotary_emb(v, pos)
+            q, k = apply_rope(q, k, cos, sin)
+            kv_out.append((k.detach(), v.detach()))
+
+            if kv_star is None:
+                kr = repeat_kv(k, attn.num_key_value_groups)
+                vr = repeat_kv(v, attn.num_key_value_groups)
+                out = F.scaled_dot_product_attention(q, kr, vr, is_causal=seqlen > 1)
+            else:
+                ks, vs = kv_star[i]
+                out = self._eq_attn_fn(q, k, v, ks, vs, attn.num_key_value_groups, attn.head_dim)
+            out = out.transpose(1, 2).contiguous().view(bsz, seqlen, attn.num_heads * attn.head_dim)
+            h = residual + attn.o_proj(out)
+            h = h + layer.mlp(layer.post_attention_layernorm(h))
+
+        ux = self.u_proj(x.float()).to(h.dtype)
+        cand = self.base.norm(h + ux)
+        beta = torch.sigmoid(self.beta_logit).to(z_in.dtype).view(1, 1, -1)
+        z_next = (1.0 - beta) * z_in + beta * cand
+        return z_next, kv_out
+
+    def deq_step_with_kv_align(
+        self,
+        z: torch.Tensor,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        kv_star: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        kv_align_targets: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        kv_align_mask: Optional[torch.Tensor] = None,
+        ckpt_mode: str = "none",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one DEQ step while accumulating normalized relative-L2 KV alignment against kv_align_targets on mask."""
+        if kv_align_targets is None or kv_align_mask is None or not bool(kv_align_mask.any().item()):
+            z_next = self.deq_step(z, x, pos, kv_star=kv_star, ckpt_mode=ckpt_mode)
+            return z_next, z.new_zeros((), dtype=torch.float32)
+
+        m_f = kv_align_mask.to(dtype=torch.float32)
+        if m_f.ndim == 2:
+            m_f = m_f[:, None, :, None]  # [B, 1, L, 1]
+
+        def _body_with_align(h_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            cur = h_in
+            align_sum = h_in.new_zeros((), dtype=torch.float32)
+            for i, layer in enumerate(self.base.layers):
+                residual = cur
+                hn = layer.input_layernorm(cur)
+                attn = layer.self_attn
+                bsz, seqlen, _ = hn.shape
+                q = attn.q_proj(hn).view(bsz, seqlen, attn.num_heads, attn.head_dim).transpose(1, 2)
+                k = attn.k_proj(hn).view(bsz, seqlen, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+                v = attn.v_proj(hn).view(bsz, seqlen, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+                cos, sin = attn.rotary_emb(v, pos)
+                q, k = apply_rope(q, k, cos, sin)
+
+                kt, vt = kv_align_targets[i]
+                kf, vf = k.float(), v.float()
+                ktf, vtf = kt.detach().float(), vt.detach().float()
+                rk = ((kf - ktf).pow(2) * m_f).sum() / ((ktf.pow(2) * m_f).sum() + 1e-6)
+                rv = ((vf - vtf).pow(2) * m_f).sum() / ((vtf.pow(2) * m_f).sum() + 1e-6)
+                align_sum = align_sum + 0.5 * (rk + rv)
+
+                if kv_star is None:
+                    kr = repeat_kv(k, attn.num_key_value_groups)
+                    vr = repeat_kv(v, attn.num_key_value_groups)
+                    out = F.scaled_dot_product_attention(q, kr, vr, is_causal=seqlen > 1)
+                else:
+                    ks, vs = kv_star[i]
+                    out = self._eq_attn_fn(q, k, v, ks, vs, attn.num_key_value_groups, attn.head_dim)
+                out = out.transpose(1, 2).contiguous().view(bsz, seqlen, attn.num_heads * attn.head_dim)
+                cur = residual + attn.o_proj(out)
+                cur = cur + layer.mlp(layer.post_attention_layernorm(cur))
+            return cur, align_sum / max(1, len(self.base.layers))
+
+        if ckpt_mode == "loop":
+            f_out, l_align = checkpoint(_body_with_align, z, use_reentrant=False)
+        else:
+            f_out, l_align = _body_with_align(z)
+
+        ux = self.u_proj(x.float()).to(f_out.dtype)
+        cand = self.base.norm(f_out + ux)
+        beta = torch.sigmoid(self.beta_logit).to(z.dtype).view(1, 1, -1)
+        return (1.0 - beta) * z + beta * cand, l_align
+
     def deq_step(
         self,
         z: torch.Tensor,
