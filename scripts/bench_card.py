@@ -48,7 +48,10 @@ def ar_step_token_batch(
 
     z = wrapper.init_state(x)
     commit_idx = wrapper.resolve_commit_loop(K)
+    ema_a = getattr(wrapper, "kv_ema_alpha", 0.0)
+    use_ema = ema_a > 0.0 and wrapper.kv_commit_loop >= 0
     past_kv = dict(kv_cache)
+    slot_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     for loop_idx in range(K):
         commit = loop_idx == commit_idx
         h = z
@@ -67,7 +70,16 @@ def ar_step_token_batch(
                 va = torch.cat([pv, v], dim=-2)
             else:
                 ka, va = k, v
-            if commit:
+            if use_ema:
+                if commit:
+                    slot_kv[l_idx] = (k, v)
+                elif loop_idx > commit_idx:
+                    sk, sv = slot_kv[l_idx]
+                    slot_kv[l_idx] = (
+                        ((1.0 - ema_a) * sk.float() + ema_a * k.float()).to(k.dtype),
+                        ((1.0 - ema_a) * sv.float() + ema_a * v.float()).to(v.dtype),
+                    )
+            elif commit:
                 kv_cache[l_idx] = (ka, va)
             kr = repeat_kv(ka, attn.num_key_value_groups)
             vr = repeat_kv(va, attn.num_key_value_groups)
@@ -76,6 +88,14 @@ def ar_step_token_batch(
             h = residual + attn.o_proj(out)
             h = h + layer.mlp(layer.post_attention_layernorm(h))
         z = (1.0 - beta) * z + beta * wrapper.base.norm(h + ux)
+
+    if use_ema:
+        for l_idx, (sk, sv) in slot_kv.items():
+            if l_idx in past_kv:
+                pk, pv = past_kv[l_idx]
+                kv_cache[l_idx] = (torch.cat([pk, sk], dim=-2), torch.cat([pv, sv], dim=-2))
+            else:
+                kv_cache[l_idx] = (sk, sv)
     return z
 
 

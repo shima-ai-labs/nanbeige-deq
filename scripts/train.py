@@ -107,6 +107,7 @@ def main() -> None:
     ap.add_argument("--compile", action="store_true", help="torch.compile hot eq-KV attention kernel")
     ap.add_argument("--no-init-proj", action="store_true")
     ap.add_argument("--kv-commit-loop", type=int, default=-1, help="Loop index (0-based) whose KV commits to cache (-1=legacy K-1, 1=lock KV(z_1) for all K>=2)")
+    ap.add_argument("--kv-ema-alpha", type=float, default=0.0, help="Continuous damped KV EMA alpha for loops > kv_commit_loop (0=locked, e.g. 0.35 smoothly refines KV(z_1)->KV(z_2)->KV(z_3))")
     ap.add_argument("--ar-kv-refine-steps", type=int, default=1, help="Self-consistent fixed-point passes for student KV(z_{commit})")
     ap.add_argument("--w-kl", type=float, default=1.0)
     ap.add_argument("--w-hid", type=float, default=0.2)
@@ -123,6 +124,9 @@ def main() -> None:
     ap.add_argument("--mixed-use-student-mask", action="store_true", help="Use student Loop-0 max_prob >= tau mask in mixed AR refinement")
     ap.add_argument("--w-kv-align", type=float, default=0.0, help="Relative-L2 alignment pulling easy-token KV(z_0) into deep KV(z_1) subspace")
     ap.add_argument("--w-k2-aux", type=float, default=0.25, help="Aux K=2 KL weight when K_roll >= 3")
+    ap.add_argument("--w-mono", type=float, default=0.0, help="Per-token monotonic contrastive refinement weight ReLU(KL(z_{k+1}) - (1-margin)*KL(z_k).detach())")
+    ap.add_argument("--mono-margin", type=float, default=0.15, help="Fractional KL reduction target per extra loop in monotonic refinement loss")
+    ap.add_argument("--spring-anchor-kmax", action="store_true", help="Anchor l_drift & l_spring at K_max so intermediate K=2,3 loops stay free to refine")
     ap.add_argument("--w-z12", type=float, default=0.0, help="Gentle ||z_1 - stopgrad(z_2)||^2 manifold pull")
     ap.add_argument("--k-choices", default="2,3", help="Comma-separated unroll depths sampled per microbatch")
     ap.add_argument("--data-profile", choices=("default", "reasoning", "balanced_v6", "balanced_v7"), default="default")
@@ -176,6 +180,7 @@ def main() -> None:
         teacher_model=teacher_model,
         use_init_proj=not args.no_init_proj,
         kv_commit_loop=args.kv_commit_loop,
+        kv_ema_alpha=args.kv_ema_alpha,
     )
     if args.compile:
         wrapper.compile_kernels()
@@ -281,6 +286,9 @@ def main() -> None:
         mixed_use_student_mask=args.mixed_use_student_mask,
         w_kv_align=args.w_kv_align,
         w_k2_aux=args.w_k2_aux,
+        w_mono=args.w_mono,
+        mono_margin=args.mono_margin,
+        spring_anchor_kmax=args.spring_anchor_kmax,
         w_z12=args.w_z12,
         spring_sigma=args.spring_sigma,
         spring_target_lip=args.spring_target_lip,
@@ -330,7 +338,7 @@ def main() -> None:
             st = int(record.get("step", 0))
             flat: dict[str, float] = {}
             if record.get("type") == "step":
-                for k in ("loss", "kl", "kl1", "kv_align", "hid", "drift", "spring", "spring_ratio", "grad_norm", "lr", "tok_s", "vram_gb", "beta_mean", "ar_kv_p"):
+                for k in ("loss", "kl", "kl1", "mono", "kv_align", "hid", "drift", "spring", "spring_ratio", "grad_norm", "lr", "tok_s", "vram_gb", "beta_mean", "ar_kv_p"):
                     if k in record and isinstance(record[k], (int, float)):
                         flat[f"train/{k}"] = float(record[k])
             elif record.get("type") == "eval":
@@ -432,7 +440,8 @@ def main() -> None:
             )
 
         if step % args.eval_every == 0 or step == args.steps:
-            ar_eval_depths = (1, 2, 3) if args.w_k1_kl > 0.0 else (2, 3)
+            base_depths = [2, 3, 4] if max(k_choices) >= 4 else [2, 3]
+            ar_eval_depths = tuple(([1] if args.w_k1_kl > 0.0 else []) + base_depths)
             with amp_ctx():
                 pe = eval_parallel_depths(wrapper, val_chunks)
                 ar_quick = eval_ar_single_kv(wrapper, val_chunks, depths=ar_eval_depths, seq_len=128, max_chunks=2)
@@ -442,6 +451,10 @@ def main() -> None:
             if 1 in ar_quick["ar_depths"]:
                 ar1 = ar_quick["ar_depths"][1]
                 k1_str = f"K=1: PPL={ar1['ppl']:.1f} KL={ar1['kl']:.2f} | "
+            k4_str = ""
+            if 4 in ar_quick["ar_depths"]:
+                ar4 = ar_quick["ar_depths"][4]
+                k4_str = f" | K=4: PPL={ar4['ppl']:.1f} KL={ar4['kl']:.3f} top1={100*ar4['top1_agree']:.1f}% d={ar4['last_rel_diff']:.3f}"
             adapt_info = None
             adapt_str = ""
             if wrapper.kv_commit_loop in (0, 1) and args.w_k1_kl > 0.0 and (wrapper.kv_commit_loop == 0 or args.mixed_kv_commit):
@@ -473,7 +486,7 @@ def main() -> None:
                 )
             summary = (
                 f"AR22 {k1_str}K=2: PPL={ar2['ppl']:.1f} KL={ar2['kl']:.3f} top1={100*ar2['top1_agree']:.1f}% | "
-                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} top1={100*ar3['top1_agree']:.1f}% d={ar3['last_rel_diff']:.3f} | lip={ar_quick['lipschitz']:.3f}{adapt_str}"
+                f"K=3: PPL={ar3['ppl']:.1f} KL={ar3['kl']:.3f} top1={100*ar3['top1_agree']:.1f}% d={ar3['last_rel_diff']:.3f}{k4_str} | lip={ar_quick['lipschitz']:.3f}{adapt_str}"
             )
             print(f"[EVAL step {step}] beta={b_mean:.3f} | {summary}", flush=True)
             log_metric({

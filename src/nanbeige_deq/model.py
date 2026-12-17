@@ -158,12 +158,14 @@ class DEQWrapper(nn.Module):
         teacher_model: Optional[nn.Module] = None,
         use_init_proj: bool = True,
         kv_commit_loop: int = -1,
+        kv_ema_alpha: float = 0.0,
     ):
         super().__init__()
         self.model = model
         self.base = model.model
         self.mode = mode
         self.kv_commit_loop = int(kv_commit_loop)
+        self.kv_ema_alpha = float(kv_ema_alpha)
         fix_rope_buffers(self.model)
         self.target_names = tuple(target_names)
         self.toggle = {"student": True}
@@ -527,8 +529,11 @@ class DEQWrapper(nn.Module):
         z = self.init_state(x)
         prev_z = None
         commit_idx = self.resolve_commit_loop(K)
+        ema_a = self.kv_ema_alpha
+        use_ema = ema_a > 0.0 and self.kv_commit_loop >= 0
         # Snapshot past tokens' KV (0..t-1) so post-commit refinement loops never duplicate token t!
         past_kv = dict(kv_cache)
+        slot_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for loop_idx in range(K):
             commit = loop_idx == commit_idx
             h = z
@@ -547,7 +552,16 @@ class DEQWrapper(nn.Module):
                     va = torch.cat([pv, v], dim=-2)
                 else:
                     ka, va = k, v
-                if commit:
+                if use_ema:
+                    if commit:
+                        slot_kv[l_idx] = (k, v)
+                    elif loop_idx > commit_idx:
+                        sk, sv = slot_kv[l_idx]
+                        slot_kv[l_idx] = (
+                            ((1.0 - ema_a) * sk.float() + ema_a * k.float()).to(k.dtype),
+                            ((1.0 - ema_a) * sv.float() + ema_a * v.float()).to(v.dtype),
+                        )
+                elif commit:
                     kv_cache[l_idx] = (ka, va)
                 kr = repeat_kv(ka, attn.num_key_value_groups)
                 vr = repeat_kv(va, attn.num_key_value_groups)
@@ -557,6 +571,14 @@ class DEQWrapper(nn.Module):
                 h = h + layer.mlp(layer.post_attention_layernorm(h))
             prev_z = z
             z = (1.0 - beta) * z + beta * self.base.norm(h + ux)
+
+        if use_ema:
+            for l_idx, (sk, sv) in slot_kv.items():
+                if l_idx in past_kv:
+                    pk, pv = past_kv[l_idx]
+                    kv_cache[l_idx] = (torch.cat([pk, sk], dim=-2), torch.cat([pv, sv], dim=-2))
+                else:
+                    kv_cache[l_idx] = (sk, sv)
 
         rel_diff = (
             ((z - prev_z).float().norm() / (z.float().norm() + 1e-8)).item()
@@ -703,6 +725,7 @@ class DEQWrapper(nn.Module):
             "alpha": self.alpha,
             "target_names": self.target_names,
             "kv_commit_loop": self.kv_commit_loop,
+            "kv_ema_alpha": self.kv_ema_alpha,
             "u_proj": self.u_proj.state_dict(),
             "init_proj": self.init_proj.state_dict() if self.init_proj is not None else None,
             "beta_logit": self.beta_logit.detach().cpu(),
@@ -720,6 +743,8 @@ class DEQWrapper(nn.Module):
     def load_state_dict_deq(self, payload: dict, restore_kv_commit: bool = True) -> None:
         if restore_kv_commit and "kv_commit_loop" in payload:
             self.kv_commit_loop = int(payload["kv_commit_loop"])
+        if restore_kv_commit and "kv_ema_alpha" in payload:
+            self.kv_ema_alpha = float(payload["kv_ema_alpha"])
         self.u_proj.load_state_dict(payload["u_proj"])
         if self.init_proj is not None and payload.get("init_proj") is not None:
             self.init_proj.load_state_dict(payload["init_proj"])

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .model import DEQWrapper
 
@@ -28,6 +29,9 @@ class SpringLossConfig:
     mixed_use_student_mask: bool = False  # In AR refinement, gate mixed KV using student Loop-0's own max_prob >= tau (exact inference match)
     w_kv_align: float = 0.0  # Normalized relative-L2 alignment pulling Loop-0 KV(z_0) into deep KV(z_1).detach() subspace on easy tokens
     w_k2_aux: float = 0.25  # Auxiliary K=2 KL weight when K_roll >= 3
+    w_mono: float = 0.0  # Per-token monotonic refinement margin loss ReLU(KL(z_{k+1}) - (1-margin)*KL(z_k).detach())
+    mono_margin: float = 0.15  # Target fractional KL reduction per extra loop on hard tokens (0 on easy tokens = non-regression)
+    spring_anchor_kmax: bool = False  # Anchor l_drift & l_spring at K_max (unfreezes intermediate K=2,3 loops so they can keep refining!)
     w_z12: float = 0.0  # Gentle ||z_1 - stopgrad(z_2)||^2 pull to unify K=2 & K=3 KV manifolds
     spring_sigma: float = 0.20
     spring_target_lip: float = 0.55  # Upper hinge target contraction ratio (<=0 uses legacy MSE)
@@ -112,6 +116,84 @@ def _chunked_kl_loss(
     chunk_tokens: int = 512,
 ) -> torch.Tensor:
     return chunked_jsd_kl_loss(lm_head, z_student, logits_teacher, temp=temp, chunk_tokens=chunk_tokens, jsd_beta=0.0)
+
+
+@torch.no_grad()
+def _chunked_per_tok_kl_detached(
+    lm_head: torch.nn.Module,
+    z_student: torch.Tensor,
+    logits_teacher: torch.Tensor,
+    temp: float = 1.0,
+    chunk_tokens: int = 512,
+) -> torch.Tensor:
+    """Compute detached [N] per-token forward KL(p_T || p_S) in memory-safe chunks."""
+    z_flat = z_student.reshape(-1, z_student.shape[-1])
+    t_flat = logits_teacher.reshape(-1, logits_teacher.shape[-1])
+    n_tok = z_flat.shape[0]
+    out = torch.empty(n_tok, dtype=torch.float32, device=z_flat.device)
+    for s in range(0, n_tok, chunk_tokens):
+        e = min(s + chunk_tokens, n_tok)
+        lg_s = lm_head(z_flat[s:e]).float() / temp
+        lg_t = t_flat[s:e].float() / temp
+        log_p_s = F.log_softmax(lg_s, dim=-1)
+        p_t = F.softmax(lg_t, dim=-1)
+        out[s:e] = F.kl_div(log_p_s, p_t, reduction="none").sum(dim=-1) * (temp * temp)
+    return out
+
+
+def chunked_kl_and_mono_loss(
+    lm_head: torch.nn.Module,
+    z_curr: torch.Tensor,
+    logits_teacher: torch.Tensor,
+    prev_kl_per_tok: torch.Tensor | None = None,
+    mono_margin: float = 0.15,
+    temp: float = 1.0,
+    chunk_tokens: int = 512,
+    use_ckpt: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Memory-safe (checkpointed) chunked KL(p_T || p_{S,k}) + per-token monotonic contrastive margin:
+      L_mono = mean_t ReLU(KL_t(z_k) - (1 - mono_margin) * KL_t(z_{k-1}).detach())
+    - Easy tokens (prev KL ≈ 0): strict non-regression guardrail (KL_k <= KL_{k-1}).
+    - Hard tokens (prev KL large): pushes Loop k to cut remaining error by >= mono_margin.
+    - prev_kl_per_tok is detached so Loop k can NEVER cheat by sabotaging Loop k-1.
+    """
+    z_flat = z_curr.reshape(-1, z_curr.shape[-1])
+    t_flat = logits_teacher.reshape(-1, logits_teacher.shape[-1])
+    n_tok = z_flat.shape[0]
+    kl_tot = z_flat.new_zeros((), dtype=torch.float32)
+    mono_tot = z_flat.new_zeros((), dtype=torch.float32)
+    scale = temp * temp
+    keep_frac = 1.0 - mono_margin
+
+    def _chunk_kl_only(zc: torch.Tensor, tc: torch.Tensor) -> torch.Tensor:
+        lg_s = lm_head(zc).float() / temp
+        lg_t = tc.float() / temp
+        per_tok = F.kl_div(F.log_softmax(lg_s, dim=-1), F.softmax(lg_t, dim=-1), reduction="none").sum(dim=-1) * scale
+        return per_tok.sum()
+
+    def _chunk_kl_mono(zc: torch.Tensor, tc: torch.Tensor, pc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        lg_s = lm_head(zc).float() / temp
+        lg_t = tc.float() / temp
+        per_tok = F.kl_div(F.log_softmax(lg_s, dim=-1), F.softmax(lg_t, dim=-1), reduction="none").sum(dim=-1) * scale
+        return per_tok.sum(), F.relu(per_tok - keep_frac * pc).sum()
+
+    for s in range(0, n_tok, chunk_tokens):
+        e = min(s + chunk_tokens, n_tok)
+        zc, tc = z_flat[s:e], t_flat[s:e]
+        if prev_kl_per_tok is None:
+            ks = checkpoint(_chunk_kl_only, zc, tc, use_reentrant=False) if (use_ckpt and zc.requires_grad) else _chunk_kl_only(zc, tc)
+            kl_tot = kl_tot + ks
+        else:
+            pc = prev_kl_per_tok[s:e].detach()
+            if use_ckpt and zc.requires_grad:
+                ks, ms = checkpoint(_chunk_kl_mono, zc, tc, pc, use_reentrant=False)
+            else:
+                ks, ms = _chunk_kl_mono(zc, tc, pc)
+            kl_tot = kl_tot + ks
+            mono_tot = mono_tot + ms
+
+    return kl_tot / n_tok, mono_tot / n_tok
 
 
 def chunked_gated_k1_loss(
@@ -268,14 +350,32 @@ def compute_spring_losses(
                     kv_1_ref = kv_1
                     align_easy_m = (teacher_easy_m | cur_easy) if (teacher_easy_m is not None and cur_easy is not None) else teacher_easy_m
                 else:
+                    ema_a = getattr(wrapper, "kv_ema_alpha", 0.0)
+                    use_ema = ema_a > 0.0 and wrapper.kv_commit_loop >= 0
                     kv_seed = kv_T
                     kv_1 = kv_T
                     n_passes = 1 + (cfg.ar_kv_refine_steps if wrapper.kv_commit_loop >= 0 else 0)
                     for _ in range(n_passes):
                         z_prev = z0_init.detach()
-                        for _ in range(commit_idx):
-                            z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_seed, ckpt_mode="none")
-                        kv_1 = wrapper.extract_kv_star(z_prev, pos)
+                        if use_ema:
+                            kv_ema = kv_seed
+                            for li in range(K_roll):
+                                z_prev, kv_l = wrapper.step_and_extract_kv(z_prev, x, pos, kv_star=kv_seed)
+                                if li == commit_idx:
+                                    kv_ema = kv_l
+                                elif li > commit_idx:
+                                    kv_ema = [
+                                        (
+                                            ((1.0 - ema_a) * ek.float() + ema_a * lk.float()).to(lk.dtype),
+                                            ((1.0 - ema_a) * ev.float() + ema_a * lv.float()).to(lv.dtype),
+                                        )
+                                        for (ek, ev), (lk, lv) in zip(kv_ema, kv_l)
+                                    ]
+                            kv_1 = kv_ema
+                        else:
+                            for _ in range(commit_idx):
+                                z_prev = wrapper.deq_step(z_prev, x, pos, kv_star=kv_seed, ckpt_mode="none")
+                            kv_1 = wrapper.extract_kv_star(z_prev, pos)
                         kv_seed = kv_1
                     kv_star = kv_seed
                     kv_1_ref = kv_1
@@ -292,8 +392,7 @@ def compute_spring_losses(
                 align_easy_m = teacher_easy_m
 
     z = z0_init
-    z_k1 = None
-    z_k2 = None
+    z_traj: list[torch.Tensor] = []
     l_kv_align = z.new_zeros((), dtype=torch.float32)
     for k in range(K_roll):
         step_kv = None if (wrapper.kv_commit_loop == 0 and k == 0) else kv_star
@@ -303,16 +402,12 @@ def compute_spring_losses(
             )
         else:
             z = wrapper.deq_step(z, x, pos, kv_star=step_kv, ckpt_mode=cfg.ckpt_mode)
-        if k == 0:
-            z_k1 = z
-        elif k == 1:
-            z_k2 = z
+        z_traj.append(z)
+    z_k1 = z_traj[0] if len(z_traj) >= 1 else None
+    z_k2 = z_traj[1] if len(z_traj) >= 2 else None
 
-    l_kl_final = _chunked_kl_loss(
-        wrapper.model.lm_head, z, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
-    )
-    l_kl = l_kl_final
     kl1_val = 0.0
+    l_mono = z.new_zeros((), dtype=torch.float32)
 
     def _compute_k1_loss(zk1: torch.Tensor) -> torch.Tensor:
         if cfg.k1_conf_thresh > 0.0:
@@ -331,21 +426,63 @@ def compute_spring_losses(
             wrapper.model.lm_head, zk1, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
         )
 
-    if K_roll >= 3 and z_k2 is not None and cfg.w_k2_aux > 0.0:
-        l_kl2 = _chunked_kl_loss(
-            wrapper.model.lm_head, z_k2, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
-        )
+    if cfg.w_mono > 0.0 and K_roll >= 3:
+        # Supervise every depth k = 2..K_roll with checkpointed KL + per-token monotonic contrastive margin (k-1 -> k)
+        depth_kls: list[torch.Tensor] = []
+        mono_terms: list[torch.Tensor] = []
+        prev_kl_det: torch.Tensor | None = None
+        for idx_k in range(1, K_roll):  # idx_k=1 -> K=2, idx_k=2 -> K=3, idx_k=3 -> K=4
+            zk = z_traj[idx_k]
+            if idx_k == 1:
+                kl_k, _ = chunked_kl_and_mono_loss(
+                    wrapper.model.lm_head, zk, logits_T, prev_kl_per_tok=None,
+                    temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens, use_ckpt=(cfg.ckpt_mode != "none"),
+                )
+            else:
+                prev_kl_det = _chunked_per_tok_kl_detached(
+                    wrapper.model.lm_head, z_traj[idx_k - 1], logits_T,
+                    temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens,
+                )
+                kl_k, mk = chunked_kl_and_mono_loss(
+                    wrapper.model.lm_head, zk, logits_T, prev_kl_per_tok=prev_kl_det,
+                    mono_margin=cfg.mono_margin, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens,
+                    use_ckpt=(cfg.ckpt_mode != "none"),
+                )
+                mono_terms.append(mk)
+            depth_kls.append(kl_k)
+
+        if len(depth_kls) == 2:  # K_roll == 3: K=2, K=3
+            l_kl = cfg.w_k2_aux * depth_kls[0] + (1.0 - cfg.w_k2_aux) * depth_kls[1]
+        else:  # K_roll >= 4: emphasize deepest loop while supervising every intermediate depth
+            w_last = 0.50
+            w_rem = (1.0 - w_last) / (len(depth_kls) - 1)
+            l_kl = sum(w_rem * dkl for dkl in depth_kls[:-1]) + w_last * depth_kls[-1]
+        if mono_terms:
+            l_mono = sum(mono_terms) / len(mono_terms)
         if cfg.w_k1_kl > 0.0 and z_k1 is not None:
             l_kl1 = _compute_k1_loss(z_k1)
             kl1_val = l_kl1.item()
-            w_main = max(0.1, 1.0 - cfg.w_k1_kl - cfg.w_k2_aux)
-            l_kl = w_main * l_kl_final + cfg.w_k2_aux * l_kl2 + cfg.w_k1_kl * l_kl1
-        else:
-            l_kl = (1.0 - cfg.w_k2_aux) * l_kl_final + cfg.w_k2_aux * l_kl2
-    elif K_roll == 2 and cfg.w_k1_kl > 0.0 and z_k1 is not None:
-        l_kl1 = _compute_k1_loss(z_k1)
-        kl1_val = l_kl1.item()
-        l_kl = (1.0 - cfg.w_k1_kl) * l_kl_final + cfg.w_k1_kl * l_kl1
+            l_kl = (1.0 - cfg.w_k1_kl) * l_kl + cfg.w_k1_kl * l_kl1
+    else:
+        l_kl_final = _chunked_kl_loss(
+            wrapper.model.lm_head, z, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
+        )
+        l_kl = l_kl_final
+        if K_roll >= 3 and z_k2 is not None and cfg.w_k2_aux > 0.0:
+            l_kl2 = _chunked_kl_loss(
+                wrapper.model.lm_head, z_k2, logits_T, temp=cfg.kl_temp, chunk_tokens=cfg.kl_chunk_tokens
+            )
+            if cfg.w_k1_kl > 0.0 and z_k1 is not None:
+                l_kl1 = _compute_k1_loss(z_k1)
+                kl1_val = l_kl1.item()
+                w_main = max(0.1, 1.0 - cfg.w_k1_kl - cfg.w_k2_aux)
+                l_kl = w_main * l_kl_final + cfg.w_k2_aux * l_kl2 + cfg.w_k1_kl * l_kl1
+            else:
+                l_kl = (1.0 - cfg.w_k2_aux) * l_kl_final + cfg.w_k2_aux * l_kl2
+        elif K_roll == 2 and cfg.w_k1_kl > 0.0 and z_k1 is not None:
+            l_kl1 = _compute_k1_loss(z_k1)
+            kl1_val = l_kl1.item()
+            l_kl = (1.0 - cfg.w_k1_kl) * l_kl_final + cfg.w_k1_kl * l_kl1
 
     l_hid = F.mse_loss(z.float(), z_T.float())
     l_z12 = (
@@ -356,10 +493,16 @@ def compute_spring_losses(
 
     # Slice batch for drift + spring regularizers to halve regularizer compute
     b_reg = max(1, min(bsz, int(round(bsz * cfg.reg_frac))))
-    z_star = z[:b_reg].detach()
     x_reg = x[:b_reg]
     pos_reg = pos[:b_reg]
     kv_reg = [(ks[:b_reg], vs[:b_reg]) for ks, vs in kv_star]
+    z_star = z[:b_reg].detach()
+    k_max_anchor = max(cfg.k_choices)
+    if cfg.spring_anchor_kmax and K_roll < k_max_anchor:
+        # Roll z_star forward to K_max under no_grad so l_drift/l_spring never prematurely freeze K=2 or K=3!
+        with torch.no_grad():
+            for _ in range(k_max_anchor - K_roll):
+                z_star = wrapper.deq_step(z_star, x_reg, pos_reg, kv_star=kv_reg, ckpt_mode="none")
 
     # Zero-velocity attractor at z*
     z_drift_next = wrapper.deq_step(z_star, x_reg, pos_reg, kv_star=kv_reg, ckpt_mode=cfg.ckpt_mode)
@@ -390,6 +533,7 @@ def compute_spring_losses(
 
     total = (
         cfg.w_kl * l_kl
+        + cfg.w_mono * l_mono
         + cfg.w_hid * l_hid
         + cfg.w_drift * l_drift
         + cfg.w_spring * l_spring
@@ -400,6 +544,7 @@ def compute_spring_losses(
         "loss": total.item(),
         "kl": l_kl.item(),
         "kl1": kl1_val,
+        "mono": l_mono.item(),
         "kv_align": l_kv_align.item(),
         "hid": l_hid.item(),
         "drift": l_drift.item(),

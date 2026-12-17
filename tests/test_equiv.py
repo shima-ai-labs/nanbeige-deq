@@ -544,3 +544,83 @@ def test_v10_aligned_mixed_commit_student_mask_and_kv_align():
         loss.backward()
         assert loss.item() > 0.0 and m["kv_align"] > 0.0
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())
+
+
+def test_v11_continuous_ema_kv_and_monotonic_refinement():
+    """
+    Verify v11 continuous damped KV commit (kv_ema_alpha>0) + monotonic contrastive refinement (w_mono>0):
+      1. Sequential AR with kv_ema_alpha=0.35 matches exact parallel unroll (under committed kv_ema) to <1e-5 for K=2, 3, 4!
+      2. Batched ar_step_token_batch matches single-stream ar_step_token to <1e-5 with kv_ema_alpha=0.35.
+      3. kv_ema_alpha round-trips via state_dict_deq / load_state_dict_deq.
+      4. compute_spring_losses with w_mono=0.5, spring_anchor_kmax=True, k_choices=(3,)/(4,) backprops cleanly with mono>=0.
+    """
+    import copy, sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from bench_card import ar_step_token_batch
+
+    torch.manual_seed(23)
+    s = TinyNanbeige()
+    t = copy.deepcopy(s)
+    w = DEQWrapper(s, mode="full", teacher_model=t, use_init_proj=True, kv_commit_loop=1, kv_ema_alpha=0.35)
+    nn.init.normal_(w.u_proj.weight, std=0.05)
+    nn.init.normal_(w.init_proj.weight, std=0.05)
+
+    ids = torch.randint(0, 64, (2, 8))
+    pos = torch.arange(8).unsqueeze(0)
+    x = w.base.embed_tokens(ids[:1])
+
+    with torch.no_grad():
+        for K in (2, 3, 4):
+            kv_c: dict = {}
+            zs_seq = []
+            for idx_t in range(8):
+                zt, _ = w.ar_step_token(ids[:1, idx_t : idx_t + 1], idx_t, kv_c, K=K)
+                zs_seq.append(zt)
+            out_seq = torch.cat(zs_seq, dim=1)
+
+            # Exact parallel unroll using committed EMA KV cache must match sequential AR to <1e-5!
+            kv_par = [kv_c[l] for l in range(len(w.base.layers))]
+            z = w.init_state(x)
+            for _ in range(K):
+                z = w.deq_step(z, x, pos, kv_star=kv_par)
+            diff = (z - out_seq).abs().max().item()
+            assert diff < 1e-5, f"continuous EMA KV parallel vs AR mismatch at K={K}: {diff}"
+
+            # Batched ar_step_token_batch must also match single-stream ar_step_token to <1e-5!
+            kv_b: dict = {}
+            zs_b = []
+            valid = torch.ones((1, 8), dtype=torch.bool)
+            for idx_t in range(8):
+                zb = ar_step_token_batch(
+                    w, ids[:1, idx_t : idx_t + 1], torch.tensor([[idx_t]]), valid[:, : idx_t + 1], kv_b, K=K
+                )
+                zs_b.append(zb)
+            diff_b = (torch.cat(zs_b, dim=1) - out_seq).abs().max().item()
+            assert diff_b < 1e-5, f"batched vs single continuous EMA KV mismatch at K={K}: {diff_b}"
+
+        # Round-trip kv_ema_alpha through state_dict_deq
+        sd = w.state_dict_deq()
+        assert abs(sd["kv_ema_alpha"] - 0.35) < 1e-6
+        w2 = DEQWrapper(copy.deepcopy(t), mode="full", teacher_model=t, use_init_proj=True)
+        w2.load_state_dict_deq(sd)
+        assert abs(w2.kv_ema_alpha - 0.35) < 1e-6
+
+    for kc in ((2,), (3,), (4,)):
+        for p in w.trainable_parameters():
+            p.grad = None
+        cfg = SpringLossConfig(
+            ckpt_mode="loop",
+            k_choices=kc,
+            w_k2_aux=0.30,
+            w_mono=0.50,
+            mono_margin=0.15,
+            spring_anchor_kmax=True,
+            kl_chunk_tokens=4,
+        )
+        loss, m = compute_spring_losses(w, ids, cfg, ar_kv_prob=1.0)
+        loss.backward()
+        assert loss.item() > 0.0 and m["mono"] >= 0.0
+        if kc[0] >= 3:
+            assert m["mono"] > 0.0
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())
