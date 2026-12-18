@@ -140,6 +140,7 @@ def main() -> None:
     ap.add_argument("--ar-kv-max", type=float, default=0.75, help="Max prob of AR-matched student KV")
     ap.add_argument("--log-every", type=int, default=20)
     ap.add_argument("--eval-every", type=int, default=200)
+    ap.add_argument("--probe-every", type=int, default=0, help="If >0, run live ARC-40 + GSM-20 + Alpaca-KL (8+8) probe for K=2,3 every N steps")
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--hf-milestone-every", type=int, default=2000)
     ap.add_argument("--out-dir", default="checkpoints")
@@ -269,6 +270,43 @@ def main() -> None:
     )
     val_chunks = load_wikitext_eval(tok, seq_len=256, n_chunks=12)
 
+    probe_data = None
+    if args.probe_every > 0:
+        try:
+            from datasets import load_dataset
+            from bench_card import format_prompt, parse_arc_answer, parse_gsm8k_num
+
+            _arc_ds = load_dataset("allenai/ai2_arc", "ARC-Challenge", split="test")
+            _arc_p, _arc_lbls, _arc_g = [], [], []
+            for _r in (_arc_ds[i] for i in range(40)):
+                _ch = "\n".join(f"{l}. {t}" for l, t in zip(_r["choices"]["label"], _r["choices"]["text"]))
+                _q = f"Answer the following multiple-choice question. Reply with only the letter of the correct answer.\n\nQuestion: {_r['question']}\n{_ch}\n\nAnswer:"
+                _arc_p.append(format_prompt(tok, _q, enable_thinking=False))
+                _arc_lbls.append([l.upper() for l in _r["choices"]["label"]])
+                _arc_g.append(_r["answerKey"].upper())
+
+            _gsm_ds = load_dataset("openai/gsm8k", "main", split="test")
+            _gsm_p, _gsm_g = [], []
+            for _r in (_gsm_ds[i] for i in range(20)):
+                _q = f"Solve the following math problem step by step. Put your final numeric answer after #### at the end.\n\n{_r['question']}"
+                _gsm_p.append(format_prompt(tok, _q, enable_thinking=False))
+                _gsm_g.append(parse_gsm8k_num(_r["answer"]))
+
+            _alp_ds = load_dataset("mlabonne/harmless_alpaca", split="test")
+            _alp_ids = [
+                format_prompt(tok, _alp_ds[i].get("text") or _alp_ds[i].get("instruction") or "", enable_thinking=(i >= 8))[:128]
+                for i in range(16)
+            ]
+            probe_data = {
+                "arc": (_arc_p, _arc_lbls, _arc_g),
+                "gsm": (_gsm_p, _gsm_g),
+                "alp": _alp_ids,
+                "eos": {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")},
+            }
+            print("[probe] preloaded live benchmark probe: ARC-40 + GSM-20 + Alpaca-KL (8 NT + 8 TH)", flush=True)
+        except Exception as e:
+            print(f"[probe] preload failed (non-fatal): {e}", flush=True)
+
     k_choices = tuple(int(x) for x in args.k_choices.split(",") if x.strip())
     loss_cfg = SpringLossConfig(
         w_kl=args.w_kl,
@@ -349,6 +387,12 @@ def main() -> None:
                         for mk in ("ppl", "kl", "top1_agree", "last_rel_diff"):
                             if mk in dv and isinstance(dv[mk], (int, float)):
                                 flat[f"eval/ar_K{dk}_{mk}"] = float(dv[mk])
+            elif record.get("type") == "probe":
+                for dk, dv in record.get("probe", {}).items():
+                    if isinstance(dv, dict):
+                        for mk in ("arc", "gsm", "alp_kl", "alp_top1"):
+                            if mk in dv and isinstance(dv[mk], (int, float)):
+                                flat[f"probe/K{dk}_{mk}"] = float(dv[mk])
             if flat:
                 mlflow_client.log_metrics(flat, step=st)
         except Exception as e:
@@ -499,6 +543,69 @@ def main() -> None:
                 **({"adaptive": adapt_info} if adapt_info is not None else {}),
             })
             maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl", private=hf_private)
+
+        if args.probe_every > 0 and probe_data is not None and (step % args.probe_every == 0) and step < args.steps:
+            try:
+                from bench_card import ar_generate_batch, parse_arc_answer, parse_gsm8k_num
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                wrapper.model.eval()
+                tp0 = time.time()
+                probe_res: dict[str, dict[str, float]] = {}
+                _arc_p, _arc_lbls, _arc_g = probe_data["arc"]
+                _gsm_p, _gsm_g = probe_data["gsm"]
+                _alp_ids = probe_data["alp"]
+                _eos = probe_data["eos"]
+                with torch.no_grad(), amp_ctx():
+                    for pk in (2, 3):
+                        # ARC-40 (bs=20, max_new=16)
+                        _ap = []
+                        for _i in range(0, len(_arc_p), 20):
+                            _outs = ar_generate_batch(wrapper, _arc_p[_i:_i+20], tok.eos_token_id, _eos, max_new_tokens=16, K=pk)
+                            _ap.extend(tok.decode(_o, skip_special_tokens=True) for _o in _outs)
+                        _arc_acc = sum(parse_arc_answer(p, lbls) == g for p, lbls, g in zip(_ap, _arc_lbls, _arc_g)) / len(_arc_g)
+
+                        # GSM-20 (bs=10, max_new=512)
+                        _gp = []
+                        for _i in range(0, len(_gsm_p), 10):
+                            _outs = ar_generate_batch(wrapper, _gsm_p[_i:_i+10], tok.eos_token_id, _eos, max_new_tokens=512, K=pk)
+                            _gp.extend(tok.decode(_o, skip_special_tokens=True) for _o in _outs)
+                        _gsm_acc = sum(parse_gsm8k_num(p) == g and g != "" for p, g in zip(_gp, _gsm_g)) / len(_gsm_g)
+
+                        # Harmless-Alpaca KL (8 NT + 8 TH, seq_len<=128)
+                        _kls, _t1s = [], []
+                        for _ids in _alp_ids:
+                            _t = torch.tensor([_ids], dtype=torch.long, device="cuda")
+                            _, _lg_T = wrapper.teacher_forward(_t)
+                            _h_s, _ = wrapper.ar_forward(_t, K=pk)
+                            _lg_s = wrapper.model.lm_head(_h_s).float()
+                            _p_T = torch.nn.functional.softmax(_lg_T[0].float(), dim=-1)
+                            _kls.append(torch.nn.functional.kl_div(torch.nn.functional.log_softmax(_lg_s[0], dim=-1), _p_T, reduction="batchmean").item())
+                            _t1s.append((_lg_s[0].argmax(-1) == _lg_T[0].argmax(-1)).float().mean().item())
+
+                        probe_res[str(pk)] = {
+                            "arc": round(_arc_acc, 4),
+                            "gsm": round(_gsm_acc, 4),
+                            "alp_kl": round(sum(_kls) / len(_kls), 4),
+                            "alp_top1": round(sum(_t1s) / len(_t1s), 4),
+                        }
+                _dt = time.time() - tp0
+                p2, p3 = probe_res["2"], probe_res["3"]
+                print(
+                    f"[PROBE step {step}] ({_dt:.1f}s) | "
+                    f"K=2: ARC={100*p2['arc']:.1f}% GSM={100*p2['gsm']:.0f}% AlpKL={p2['alp_kl']:.3f} ({100*p2['alp_top1']:.1f}%) | "
+                    f"K=3: ARC={100*p3['arc']:.1f}% GSM={100*p3['gsm']:.0f}% AlpKL={p3['alp_kl']:.3f} ({100*p3['alp_top1']:.1f}%)",
+                    flush=True,
+                )
+                log_metric({"type": "probe", "step": step, "elapsed_s": round(_dt, 1), "probe": probe_res})
+                maybe_push_hf(metrics_path, args.hf_repo, "metrics.jsonl", private=hf_private)
+            except Exception as e:
+                print(f"[probe] step {step} failed (non-fatal): {e}", flush=True)
+            finally:
+                wrapper.model.train()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
         if step % args.save_every == 0 or step == args.steps:
             deq_bf16 = _cast_state_bf16(wrapper.state_dict_deq())
