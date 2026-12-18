@@ -376,7 +376,7 @@ def main() -> None:
     for step in range(start_step + 1, args.steps + 1):
         for o in opts:
             o.zero_grad(set_to_none=True)
-        acc = {"loss": 0.0, "kl": 0.0, "kl1": 0.0, "hid": 0.0, "drift": 0.0, "spring": 0.0, "spring_ratio": 0.0}
+        acc = {"loss": 0.0, "kl": 0.0, "kl1": 0.0, "mono": 0.0, "kv_align": 0.0, "hid": 0.0, "drift": 0.0, "spring": 0.0, "spring_ratio": 0.0}
 
         # Linearly ramp AR-matched student KV probability from ar_kv_init -> ar_kv_max
         prog = step / max(1, args.steps)
