@@ -60,9 +60,9 @@ PRESETS: dict[str, dict] = {
             "--model alfiwillianz/Nanbeige4.3-3B-Abliterated --mode full "
             "--steps 4500 --seq-len 1024 --batch-size 2 --grad-accum 2 "
             "--data-profile balanced_v6 --optimizer muon --scheduler onecycle "
-            "--lr 4e-5 --l2sp 0.05 --l2sp-min 0.005 --ckpt-mode layer "
+            "--lr 4e-5 --l2sp 0.05 --l2sp-min 0.005 --ckpt-mode loop --compile "
             "--kv-commit-loop 1 --kv-split-layer 10 --kv-ema-alpha 0.0 "
-            "--k-choices 2,3,4 --w-k2-aux 0.30 --w-mono 0.50 --mono-margin 0.15 "
+            "--k-choices 2,3 --w-k2-aux 0.30 --w-mono 0.50 --mono-margin 0.15 "
             "--spring-anchor-kmax --ar-kv-init 0.15 --ar-kv-start 0.0 --ar-kv-max 1.0 "
             "--w-k1-kl 0.25 --k1-conf-thresh 0.95 --k1-hard-cap 0.55 --w-k1-hard-cap 0.5 "
             "--mixed-kv-commit --mixed-kv-prob 0.5 --mixed-tau-min 0.88 --mixed-tau-max 0.99 "
@@ -170,7 +170,7 @@ def _log_bench_to_mlflow(run_name: str, out_dir: Path, step: int = 4500) -> None
     image=img,
     volumes={"/vol": vol},
     secrets=_SECRETS,
-    timeout=10800,  # 3h hard cap (~$12.80 worst-case) so billing can never run away
+    timeout=14400,  # 4h hard cap so billing can never run away while leaving headroom for evals
 )
 def run_deq_h100(
     run_name: str,
