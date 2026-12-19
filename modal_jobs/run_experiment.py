@@ -73,6 +73,26 @@ PRESETS: dict[str, dict] = {
         "bench_depths": "2,3,4",
         "run_early_exit": True,
     },
+    "v14": {
+        "run_name": "v14-mixed-unaligned-mono-L1024",
+        "hf_repo": "spuun/nanbeige4.3-3b-deq-v14",
+        "train_args": (
+            "--model alfiwillianz/Nanbeige4.3-3B-Abliterated --mode full "
+            "--steps 4500 --seq-len 1024 --batch-size 2 --grad-accum 2 "
+            "--data-profile balanced_v6 --optimizer muon --scheduler onecycle "
+            "--lr 4e-5 --l2sp 0.05 --l2sp-min 0.005 --ckpt-mode layer --compile "
+            "--kv-commit-loop 1 --kv-split-layer 0 --kv-ema-alpha 0.0 "
+            "--k-choices 2,3 --w-k2-aux 0.30 --w-mono 0.50 --mono-margin 0.15 "
+            "--spring-anchor-kmax --ar-kv-init 0.15 --ar-kv-start 0.0 --ar-kv-max 1.0 "
+            "--w-k1-kl 0.25 --k1-conf-thresh 0.95 --k1-hard-cap 0.55 --w-k1-hard-cap 0.5 "
+            "--mixed-kv-commit --mixed-kv-prob 0.5 --mixed-tau-min 0.88 --mixed-tau-max 0.99 "
+            "--mixed-use-student-mask --w-kv-align 0.0 "
+            "--eval-every 250 --probe-every 500 --save-every 500 --hf-milestone-every 2000 "
+            "--hf-public"
+        ),
+        "bench_depths": "2,3,4",
+        "run_early_exit": True,
+    },
 }
 
 
@@ -170,7 +190,7 @@ def _log_bench_to_mlflow(run_name: str, out_dir: Path, step: int = 4500) -> None
     image=img,
     volumes={"/vol": vol},
     secrets=_SECRETS,
-    timeout=14400,  # 4h hard cap so billing can never run away while leaving headroom for evals
+    timeout=10500,  # 2h55m hard cap (~$12.50 max) so remaining $13.82 balance stays safely under ceiling
 )
 def run_deq_h100(
     run_name: str,
