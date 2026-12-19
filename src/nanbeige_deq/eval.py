@@ -38,6 +38,10 @@ def eval_parallel_depths(
             _, z_e = wrapper.extract_kv_star_and_step(z_T, x, pos)
             kv_star = wrapper.extract_kv_star(z_e, pos)
             z = wrapper.init_state(x)
+            split_l = max(0, int(getattr(wrapper, "kv_split_layer", 0)))
+            if split_l > 0:
+                kv_0 = wrapper.extract_kv_star(z, pos)
+                kv_star = kv_0[:split_l] + kv_star[split_l:]
 
         for k in range(1, max_k + 1):
             step_kv = None if (wrapper.kv_commit_loop == 0 and k == 1) else kv_star

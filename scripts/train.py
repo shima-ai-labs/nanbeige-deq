@@ -108,6 +108,7 @@ def main() -> None:
     ap.add_argument("--no-init-proj", action="store_true")
     ap.add_argument("--kv-commit-loop", type=int, default=-1, help="Loop index (0-based) whose KV commits to cache (-1=legacy K-1, 1=lock KV(z_1) for all K>=2)")
     ap.add_argument("--kv-ema-alpha", type=float, default=0.0, help="Continuous damped KV EMA alpha for loops > kv_commit_loop (0=locked, e.g. 0.35 smoothly refines KV(z_1)->KV(z_2)->KV(z_3))")
+    ap.add_argument("--kv-split-layer", type=int, default=0, help="Layer-split early exit boundary M: layers 0..M-1 always commit Loop-0 KV(z_0); layers M..L-1 use kv_commit_loop (+ optional mixed/kv_align)")
     ap.add_argument("--ar-kv-refine-steps", type=int, default=1, help="Self-consistent fixed-point passes for student KV(z_{commit})")
     ap.add_argument("--w-kl", type=float, default=1.0)
     ap.add_argument("--w-hid", type=float, default=0.2)
@@ -182,6 +183,7 @@ def main() -> None:
         use_init_proj=not args.no_init_proj,
         kv_commit_loop=args.kv_commit_loop,
         kv_ema_alpha=args.kv_ema_alpha,
+        kv_split_layer=args.kv_split_layer,
     )
     if args.compile:
         wrapper.compile_kernels()
@@ -387,6 +389,11 @@ def main() -> None:
                         for mk in ("ppl", "kl", "top1_agree", "last_rel_diff"):
                             if mk in dv and isinstance(dv[mk], (int, float)):
                                 flat[f"eval/ar_K{dk}_{mk}"] = float(dv[mk])
+                ad = record.get("adaptive")
+                if isinstance(ad, dict):
+                    for mk in ("ppl", "kl", "top1_agree", "exit_rate", "avg_k"):
+                        if mk in ad and isinstance(ad[mk], (int, float)):
+                            flat[f"eval/adapt_{mk}"] = float(ad[mk])
             elif record.get("type") == "probe":
                 for dk, dv in record.get("probe", {}).items():
                     if isinstance(dv, dict):
@@ -700,6 +707,7 @@ def main() -> None:
             "base_model": args.model,
             "mode": args.mode,
             "kv_commit_loop": wrapper.kv_commit_loop,
+            "kv_split_layer": wrapper.kv_split_layer,
             "deq_map": "z_0 = x + init_proj(x); z_{k+1} = (1 - beta) * z_k + beta * Norm(F_W(z_k; KV_shared) + U(x))",
             "kv_layers": model.config.num_hidden_layers,
             "beta_mean": float(torch.sigmoid(wrapper.beta_logit).mean().item()),

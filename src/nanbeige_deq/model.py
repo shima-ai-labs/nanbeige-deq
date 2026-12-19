@@ -159,6 +159,7 @@ class DEQWrapper(nn.Module):
         use_init_proj: bool = True,
         kv_commit_loop: int = -1,
         kv_ema_alpha: float = 0.0,
+        kv_split_layer: int = 0,
     ):
         super().__init__()
         self.model = model
@@ -166,6 +167,7 @@ class DEQWrapper(nn.Module):
         self.mode = mode
         self.kv_commit_loop = int(kv_commit_loop)
         self.kv_ema_alpha = float(kv_ema_alpha)
+        self.kv_split_layer = int(kv_split_layer)
         fix_rope_buffers(self.model)
         self.target_names = tuple(target_names)
         self.toggle = {"student": True}
@@ -406,15 +408,22 @@ class DEQWrapper(nn.Module):
         kv_align_targets: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
         kv_align_mask: Optional[torch.Tensor] = None,
         ckpt_mode: str = "none",
+        kv_align_start_layer: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one DEQ step while accumulating normalized relative-L2 KV alignment against kv_align_targets on mask."""
-        if kv_align_targets is None or kv_align_mask is None or not bool(kv_align_mask.any().item()):
+        """Run one DEQ step while accumulating normalized relative-L2 KV alignment on layers >= kv_align_start_layer."""
+        if (
+            kv_align_targets is None
+            or kv_align_mask is None
+            or kv_align_start_layer >= len(self.base.layers)
+            or not bool(kv_align_mask.any().item())
+        ):
             z_next = self.deq_step(z, x, pos, kv_star=kv_star, ckpt_mode=ckpt_mode)
             return z_next, z.new_zeros((), dtype=torch.float32)
 
         m_f = kv_align_mask.to(dtype=torch.float32)
         if m_f.ndim == 2:
             m_f = m_f[:, None, :, None]  # [B, 1, L, 1]
+        n_aligned = max(1, len(self.base.layers) - max(0, kv_align_start_layer))
 
         def _body_with_align(h_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             cur = h_in
@@ -430,12 +439,13 @@ class DEQWrapper(nn.Module):
                 cos, sin = attn.rotary_emb(v, pos)
                 q, k = apply_rope(q, k, cos, sin)
 
-                kt, vt = kv_align_targets[i]
-                kf, vf = k.float(), v.float()
-                ktf, vtf = kt.detach().float(), vt.detach().float()
-                rk = ((kf - ktf).pow(2) * m_f).sum() / ((ktf.pow(2) * m_f).sum() + 1e-6)
-                rv = ((vf - vtf).pow(2) * m_f).sum() / ((vtf.pow(2) * m_f).sum() + 1e-6)
-                align_sum = align_sum + 0.5 * (rk + rv)
+                if i >= kv_align_start_layer:
+                    kt, vt = kv_align_targets[i]
+                    kf, vf = k.float(), v.float()
+                    ktf, vtf = kt.detach().float(), vt.detach().float()
+                    rk = ((kf - ktf).pow(2) * m_f).sum() / ((ktf.pow(2) * m_f).sum() + 1e-6)
+                    rv = ((vf - vtf).pow(2) * m_f).sum() / ((vtf.pow(2) * m_f).sum() + 1e-6)
+                    align_sum = align_sum + 0.5 * (rk + rv)
 
                 if kv_star is None:
                     kr = repeat_kv(k, attn.num_key_value_groups)
@@ -447,7 +457,7 @@ class DEQWrapper(nn.Module):
                 out = out.transpose(1, 2).contiguous().view(bsz, seqlen, attn.num_heads * attn.head_dim)
                 cur = residual + attn.o_proj(out)
                 cur = cur + layer.mlp(layer.post_attention_layernorm(cur))
-            return cur, align_sum / max(1, len(self.base.layers))
+            return cur, align_sum / n_aligned
 
         if ckpt_mode == "loop":
             f_out, l_align = checkpoint(_body_with_align, z, use_reentrant=False)
@@ -509,6 +519,12 @@ class DEQWrapper(nn.Module):
             return K - 1
         return min(self.kv_commit_loop, K - 1)
 
+    def resolve_layer_commit_loop(self, layer_idx: int, K: int) -> int:
+        """Per-layer commit loop: shallow layers < kv_split_layer always commit KV(z_0) at loop 0."""
+        if self.kv_split_layer > 0 and layer_idx < self.kv_split_layer:
+            return 0
+        return self.resolve_commit_loop(K)
+
     @torch.no_grad()
     def ar_step_token(
         self,
@@ -535,9 +551,10 @@ class DEQWrapper(nn.Module):
         past_kv = dict(kv_cache)
         slot_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for loop_idx in range(K):
-            commit = loop_idx == commit_idx
             h = z
             for l_idx, layer in enumerate(self.base.layers):
+                l_commit = self.resolve_layer_commit_loop(l_idx, K)
+                commit = loop_idx == l_commit
                 residual = h
                 hn = layer.input_layernorm(h)
                 attn = layer.self_attn
@@ -552,10 +569,10 @@ class DEQWrapper(nn.Module):
                     va = torch.cat([pv, v], dim=-2)
                 else:
                     ka, va = k, v
-                if use_ema:
+                if use_ema and l_idx >= self.kv_split_layer:
                     if commit:
                         slot_kv[l_idx] = (k, v)
-                    elif loop_idx > commit_idx:
+                    elif loop_idx > l_commit:
                         sk, sv = slot_kv[l_idx]
                         slot_kv[l_idx] = (
                             ((1.0 - ema_a) * sk.float() + ema_a * k.float()).to(k.dtype),
@@ -619,12 +636,13 @@ class DEQWrapper(nn.Module):
         k_used = K_max
 
         for loop_idx in range(K_max):
-            commit = loop_idx == commit_idx
             h = z
             loop0_kv: Optional[dict[int, tuple[torch.Tensor, torch.Tensor]]] = (
                 {} if (loop_idx == 0 and commit_idx > 0 and K_max > 1 and exit_conf > 0.0) else None
             )
             for l_idx, layer in enumerate(self.base.layers):
+                l_commit = self.resolve_layer_commit_loop(l_idx, K_max)
+                commit = loop_idx == l_commit
                 residual = h
                 hn = layer.input_layernorm(h)
                 attn = layer.self_attn
@@ -641,7 +659,7 @@ class DEQWrapper(nn.Module):
                     ka, va = k, v
                 if commit:
                     kv_cache[l_idx] = (ka, va)
-                elif loop0_kv is not None:
+                elif loop0_kv is not None and l_commit > 0:
                     loop0_kv[l_idx] = (ka, va)
                 kr = repeat_kv(ka, attn.num_key_value_groups)
                 vr = repeat_kv(va, attn.num_key_value_groups)
@@ -726,6 +744,7 @@ class DEQWrapper(nn.Module):
             "target_names": self.target_names,
             "kv_commit_loop": self.kv_commit_loop,
             "kv_ema_alpha": self.kv_ema_alpha,
+            "kv_split_layer": self.kv_split_layer,
             "u_proj": self.u_proj.state_dict(),
             "init_proj": self.init_proj.state_dict() if self.init_proj is not None else None,
             "beta_logit": self.beta_logit.detach().cpu(),
@@ -745,6 +764,8 @@ class DEQWrapper(nn.Module):
             self.kv_commit_loop = int(payload["kv_commit_loop"])
         if restore_kv_commit and "kv_ema_alpha" in payload:
             self.kv_ema_alpha = float(payload["kv_ema_alpha"])
+        if restore_kv_commit and "kv_split_layer" in payload:
+            self.kv_split_layer = int(payload["kv_split_layer"])
         self.u_proj.load_state_dict(payload["u_proj"])
         if self.init_proj is not None and payload.get("init_proj") is not None:
             self.init_proj.load_state_dict(payload["init_proj"])

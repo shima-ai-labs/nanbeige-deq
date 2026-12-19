@@ -276,6 +276,28 @@ def _student_easy_mask(
     return out.view(bsz, seqlen)
 
 
+def _combine_split_kv(
+    kv_loop0: list[tuple[torch.Tensor, torch.Tensor]],
+    kv_deep: list[tuple[torch.Tensor, torch.Tensor]],
+    split_layer: int,
+    easy_mask_4d: torch.Tensor | None = None,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Layer-split KV assembly:
+      - Shallow layers i < split_layer: ALWAYS commit Loop-0 KV(z_0) (zero subspace split, zero blinding).
+      - Deep layers i >= split_layer: commit mixed KV(z_0)/KV(z_1) if easy_mask_4d is given, else pure KV(z_1).
+    """
+    out: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for i, ((k0, v0), (kd, vd)) in enumerate(zip(kv_loop0, kv_deep)):
+        if split_layer > 0 and i < split_layer:
+            out.append((k0, v0))
+        elif easy_mask_4d is not None:
+            out.append((torch.where(easy_mask_4d, k0, kd), torch.where(easy_mask_4d, v0, vd)))
+        else:
+            out.append((kd, vd))
+    return out
+
+
 def compute_spring_losses(
     wrapper: DEQWrapper,
     input_ids: torch.Tensor,
@@ -304,6 +326,7 @@ def compute_spring_losses(
     z0_init = wrapper.init_state(x)
     kv_1_ref: list[tuple[torch.Tensor, torch.Tensor]] | None = None
     align_easy_m: torch.Tensor | None = None
+    split_l = max(0, int(getattr(wrapper, "kv_split_layer", 0)))
 
     if wrapper.kv_commit_loop == 0:
         # Exact Loop-0 KV(z_0) commit: 1:1 identical between parallel training and sequential AR for all K>=1!
@@ -326,12 +349,12 @@ def compute_spring_losses(
             )
 
             if ar_kv_prob > 0.0 and random.random() < ar_kv_prob:
-                # Match real AR decode: commit KV from z_{commit_idx} (or exact student-masked mixed KV(z_0)/KV(z_1))
+                # Match real AR decode: commit KV from z_{commit_idx} (with optional layer-split and/or mixed early-exit)
                 commit_idx = wrapper.resolve_commit_loop(K_roll)
-                if do_mixed and commit_idx == 1:
+                if (do_mixed or split_l > 0) and commit_idx == 1:
                     kv_0_init = wrapper.extract_kv_star(z0_init.detach(), pos)
-                    em4 = teacher_easy_m[:, None, :, None]
-                    kv_seed = [(torch.where(em4, k0, kt), torch.where(em4, v0, vt)) for (k0, v0), (kt, vt) in zip(kv_0_init, kv_T)]
+                    em4 = teacher_easy_m[:, None, :, None] if do_mixed else None
+                    kv_seed = _combine_split_kv(kv_0_init, kv_T, split_l, em4)
                     cur_easy = teacher_easy_m
                     kv_1 = kv_T
                     n_passes = 1 + cfg.ar_kv_refine_steps
@@ -340,15 +363,22 @@ def compute_spring_losses(
                         z_1_p, kv_loop0 = wrapper.step_and_extract_kv(z0_init.detach(), x, pos, kv_star=kv_seed)
                         # Exact 22-layer Loop-1 pass attending to kv_seed -> produces exact loop1_kv!
                         _, kv_1 = wrapper.step_and_extract_kv(z_1_p, x, pos, kv_star=kv_seed)
-                        if cfg.mixed_use_student_mask:
-                            cur_easy = _student_easy_mask(wrapper.model.lm_head, z_1_p, tau_mb, cfg.kl_chunk_tokens)
+                        if do_mixed:
+                            if cfg.mixed_use_student_mask:
+                                cur_easy = _student_easy_mask(wrapper.model.lm_head, z_1_p, tau_mb, cfg.kl_chunk_tokens)
+                            else:
+                                cur_easy = teacher_easy_m
+                            em4 = cur_easy[:, None, :, None]
                         else:
-                            cur_easy = teacher_easy_m
-                        em4 = cur_easy[:, None, :, None]
-                        kv_seed = [(torch.where(em4, k0, k1), torch.where(em4, v0, v1)) for (k0, v0), (k1, v1) in zip(kv_loop0, kv_1)]
+                            em4 = None
+                        kv_seed = _combine_split_kv(kv_loop0, kv_1, split_l, em4)
                     kv_star = kv_seed
                     kv_1_ref = kv_1
-                    align_easy_m = (teacher_easy_m | cur_easy) if (teacher_easy_m is not None and cur_easy is not None) else teacher_easy_m
+                    align_easy_m = (
+                        (teacher_easy_m | cur_easy)
+                        if (do_mixed and teacher_easy_m is not None and cur_easy is not None)
+                        else teacher_easy_m
+                    )
                 else:
                     ema_a = getattr(wrapper, "kv_ema_alpha", 0.0)
                     use_ema = ema_a > 0.0 and wrapper.kv_commit_loop >= 0
@@ -382,10 +412,10 @@ def compute_spring_losses(
                     align_easy_m = teacher_easy_m
             else:
                 kv_eq = wrapper.extract_kv_star(z_eq, pos)
-                if do_mixed:
+                if do_mixed or split_l > 0:
                     kv_0 = wrapper.extract_kv_star(z0_init.detach(), pos)
-                    em4 = teacher_easy_m[:, None, :, None]
-                    kv_star = [(torch.where(em4, k0, ke), torch.where(em4, v0, ve)) for (k0, v0), (ke, ve) in zip(kv_0, kv_eq)]
+                    em4 = teacher_easy_m[:, None, :, None] if do_mixed else None
+                    kv_star = _combine_split_kv(kv_0, kv_eq, split_l, em4)
                 else:
                     kv_star = kv_eq
                 kv_1_ref = kv_eq
@@ -398,7 +428,14 @@ def compute_spring_losses(
         step_kv = None if (wrapper.kv_commit_loop == 0 and k == 0) else kv_star
         if k == 0 and cfg.w_kv_align > 0.0 and kv_1_ref is not None and align_easy_m is not None:
             z, l_kv_align = wrapper.deq_step_with_kv_align(
-                z, x, pos, kv_star=step_kv, kv_align_targets=kv_1_ref, kv_align_mask=align_easy_m, ckpt_mode=cfg.ckpt_mode
+                z,
+                x,
+                pos,
+                kv_star=step_kv,
+                kv_align_targets=kv_1_ref,
+                kv_align_mask=align_easy_m,
+                ckpt_mode=cfg.ckpt_mode,
+                kv_align_start_layer=split_l,
             )
         else:
             z = wrapper.deq_step(z, x, pos, kv_star=step_kv, ckpt_mode=cfg.ckpt_mode)

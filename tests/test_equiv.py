@@ -624,3 +624,130 @@ def test_v11_continuous_ema_kv_and_monotonic_refinement():
         if kc[0] >= 3:
             assert m["mono"] > 0.0
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())
+
+
+def test_layer_split_early_exit_exact_equiv_and_align():
+    """
+    Verify layer-split early exit (kv_commit_loop=1, kv_split_layer=2 on 4 layers):
+      1. Shallow layers 0,1 ALWAYS commit Loop-0 KV(z_0) across K=2,3,4 and adaptive K∈{1,2}.
+      2. Deep layers 2,3 commit KV(z_1) on K>=2 and match parallel deq_step bit-for-bit (<1e-5).
+      3. Batched ar_step_token_batch matches single-stream ar_step_token (<1e-5).
+      4. deq_step_with_kv_align(..., kv_align_start_layer=2) ignores shallow layers 0,1 completely.
+      5. compute_spring_losses backprops cleanly with mixed+split+mono+kv_align and round-trips state_dict.
+    """
+    import copy
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from bench_card import ar_step_token_batch
+
+    torch.manual_seed(31)
+    s = TinyNanbeige(n_layers=4)
+    t = copy.deepcopy(s)
+    w = DEQWrapper(s, mode="full", teacher_model=t, use_init_proj=True, kv_commit_loop=1, kv_split_layer=2)
+    nn.init.normal_(w.u_proj.weight, std=0.05)
+    nn.init.normal_(w.init_proj.weight, std=0.05)
+
+    ids = torch.randint(0, 64, (2, 8))
+    pos = torch.arange(8).unsqueeze(0)
+    x = w.base.embed_tokens(ids[:1])
+
+    with torch.no_grad():
+        caches = {}
+        outs = {}
+        for K in (2, 3, 4):
+            kv_c: dict = {}
+            zs = []
+            for idx_t in range(8):
+                zt, _ = w.ar_step_token(ids[:1, idx_t : idx_t + 1], idx_t, kv_c, K=K)
+                zs.append(zt)
+            caches[K] = kv_c
+            outs[K] = torch.cat(zs, dim=1)
+
+            # Batched AR must match single-stream AR bit-for-bit
+            kv_b: dict = {}
+            zs_b = []
+            valid = torch.ones((1, 8), dtype=torch.bool)
+            for idx_t in range(8):
+                zb = ar_step_token_batch(
+                    w, ids[:1, idx_t : idx_t + 1], torch.tensor([[idx_t]]), valid[:, : idx_t + 1], kv_b, K=K
+                )
+                zs_b.append(zb)
+            assert (torch.cat(zs_b, dim=1) - outs[K]).abs().max().item() < 1e-5
+
+        # K=2,3,4 must commit the EXACT same split KV cache on all 4 layers
+        for K in (3, 4):
+            for l_idx in range(4):
+                assert (caches[K][l_idx][0] - caches[2][l_idx][0]).abs().max().item() < 1e-6
+                assert (caches[K][l_idx][1] - caches[2][l_idx][1]).abs().max().item() < 1e-6
+
+        # Shallow layers 0,1 must equal exact Loop-0 KV(z_0) from causal pass on z_0!
+        kv_z0 = w.extract_kv_star(w.init_state(x), pos)
+        for l_idx in (0, 1):
+            assert (caches[2][l_idx][0] - kv_z0[l_idx][0]).abs().max().item() < 1e-5
+            assert (caches[2][l_idx][1] - kv_z0[l_idx][1]).abs().max().item() < 1e-5
+        # Deep layers 2,3 must differ from Loop-0 KV(z_0) (they committed KV(z_1)!)
+        assert (caches[2][2][0] - kv_z0[2][0]).abs().max().item() > 1e-3
+
+        # Parallel unroll with committed split KV must match sequential AR for K=2,3,4 (<1e-5)!
+        kv_par = [caches[2][l_idx] for l_idx in range(4)]
+        for K in (2, 3, 4):
+            z = w.init_state(x)
+            for _ in range(K):
+                z = w.deq_step(z, x, pos, kv_star=kv_par)
+            assert (z - outs[K]).abs().max().item() < 1e-5, f"split parallel vs AR mismatch at K={K}"
+
+        # Adaptive forward: shallow layers 0,1 ALWAYS match KV(z_0) even with mixed K=1/K=2 exits!
+        kv_ad: dict = {}
+        for idx_t in range(8):
+            w.ar_step_token_adaptive(ids[:1, idx_t : idx_t + 1], idx_t, kv_ad, K_max=2, exit_conf=0.02)
+        for l_idx in (0, 1):
+            assert (kv_ad[l_idx][0] - kv_z0[l_idx][0]).abs().max().item() < 1e-5
+            assert (kv_ad[l_idx][1] - kv_z0[l_idx][1]).abs().max().item() < 1e-5
+
+        # kv_align with start_layer=2 must be 100% invariant to shallow layers 0,1 targets!
+        mask = torch.ones((1, 8), dtype=torch.bool)
+        z_in = w.init_state(x)
+        _, a_base = w.deq_step_with_kv_align(
+            z_in, x, pos, kv_star=kv_par, kv_align_targets=kv_par, kv_align_mask=mask, kv_align_start_layer=2
+        )
+        kv_pert_shallow = [(k + 50.0, v - 50.0) if i < 2 else (k, v) for i, (k, v) in enumerate(kv_par)]
+        _, a_shallow = w.deq_step_with_kv_align(
+            z_in, x, pos, kv_star=kv_par, kv_align_targets=kv_pert_shallow, kv_align_mask=mask, kv_align_start_layer=2
+        )
+        assert abs(a_base.item() - a_shallow.item()) < 1e-6, "shallow layers leaked into kv_align!"
+        kv_pert_deep = [(k + 50.0, v - 50.0) if i >= 2 else (k, v) for i, (k, v) in enumerate(kv_par)]
+        _, a_deep = w.deq_step_with_kv_align(
+            z_in, x, pos, kv_star=kv_par, kv_align_targets=kv_pert_deep, kv_align_mask=mask, kv_align_start_layer=2
+        )
+        assert abs(a_deep.item() - a_base.item()) > 0.1
+
+        # State-dict round-trip
+        sd = w.state_dict_deq()
+        assert sd["kv_split_layer"] == 2
+        w2 = DEQWrapper(copy.deepcopy(t), mode="full", teacher_model=t, use_init_proj=True)
+        w2.load_state_dict_deq(sd)
+        assert w2.kv_split_layer == 2
+
+    # Training backprop check with mixed + split + mono + kv_align
+    for p in w.trainable_parameters():
+        p.grad = None
+    cfg = SpringLossConfig(
+        ckpt_mode="loop",
+        k_choices=(3,),
+        w_k1_kl=0.25,
+        k1_conf_thresh=0.01,
+        mixed_kv_commit=True,
+        mixed_kv_prob=1.0,
+        mixed_use_student_mask=True,
+        w_kv_align=0.05,
+        w_mono=0.50,
+        mono_margin=0.15,
+        spring_anchor_kmax=True,
+        kl_chunk_tokens=4,
+    )
+    loss, m = compute_spring_losses(w, ids, cfg, ar_kv_prob=1.0)
+    loss.backward()
+    assert loss.item() > 0.0 and m["kv_align"] > 0.0 and m["mono"] >= 0.0
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in w.trainable_parameters())

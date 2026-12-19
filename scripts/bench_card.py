@@ -52,10 +52,12 @@ def ar_step_token_batch(
     use_ema = ema_a > 0.0 and wrapper.kv_commit_loop >= 0
     past_kv = dict(kv_cache)
     slot_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    split_l = max(0, int(getattr(wrapper, "kv_split_layer", 0)))
     for loop_idx in range(K):
-        commit = loop_idx == commit_idx
         h = z
         for l_idx, layer in enumerate(wrapper.base.layers):
+            l_commit = wrapper.resolve_layer_commit_loop(l_idx, K)
+            commit = loop_idx == l_commit
             residual = h
             hn = layer.input_layernorm(h)
             attn = layer.self_attn
@@ -70,10 +72,10 @@ def ar_step_token_batch(
                 va = torch.cat([pv, v], dim=-2)
             else:
                 ka, va = k, v
-            if use_ema:
+            if use_ema and l_idx >= split_l:
                 if commit:
                     slot_kv[l_idx] = (k, v)
-                elif loop_idx > commit_idx:
+                elif loop_idx > l_commit:
                     sk, sv = slot_kv[l_idx]
                     slot_kv[l_idx] = (
                         ((1.0 - ema_a) * sk.float() + ema_a * k.float()).to(k.dtype),
@@ -438,7 +440,10 @@ def main() -> None:
     wrapper.load_state_dict_deq(deq_state)
     if args.kv_commit_loop is not None:
         wrapper.kv_commit_loop = int(args.kv_commit_loop)
-    print(f"[bench] kv_commit_loop={wrapper.kv_commit_loop}", flush=True)
+    print(
+        f"[bench] kv_commit_loop={wrapper.kv_commit_loop}, kv_split_layer={getattr(wrapper, 'kv_split_layer', 0)}",
+        flush=True,
+    )
     student.eval()
     teacher.eval()
 
