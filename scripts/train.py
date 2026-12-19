@@ -250,11 +250,16 @@ def main() -> None:
         if "opts" in ckpt and len(ckpt["opts"]) == len(opts):
             for o, sd in zip(opts, ckpt["opts"]):
                 o.load_state_dict(sd)
+        start_step = int(ckpt.get("step", 0))
         if "scheds" in ckpt and len(ckpt["scheds"]) == len(scheds):
             for s, sd in zip(scheds, ckpt["scheds"]):
                 s.load_state_dict(sd)
-        start_step = int(ckpt.get("step", 0))
-        print(f"[resume] restored from {resume_path} at step {start_step}", flush=True)
+        elif start_step > 0:
+            # Advance LR schedulers to match resumed step when resuming full-FT weights-only checkpoint
+            for s in scheds:
+                for _ in range(start_step):
+                    s.step()
+        print(f"[resume] restored from {resume_path} at step {start_step} (lr={scheds[0].get_last_lr()[0]:.2e})", flush=True)
     elif args.init_from:
         init_ckpt = torch.load(args.init_from, map_location="cpu")
         wrapper.load_state_dict_deq(
