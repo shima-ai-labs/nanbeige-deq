@@ -425,42 +425,56 @@ class DEQWrapper(nn.Module):
             m_f = m_f[:, None, :, None]  # [B, 1, L, 1]
         n_aligned = max(1, len(self.base.layers) - max(0, kv_align_start_layer))
 
+        def _layer_with_align(layer: nn.Module, i: int, h_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            residual = h_in
+            hn = layer.input_layernorm(h_in)
+            attn = layer.self_attn
+            bsz, seqlen, _ = hn.shape
+            q = attn.q_proj(hn).view(bsz, seqlen, attn.num_heads, attn.head_dim).transpose(1, 2)
+            k = attn.k_proj(hn).view(bsz, seqlen, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+            v = attn.v_proj(hn).view(bsz, seqlen, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+            cos, sin = attn.rotary_emb(v, pos)
+            q, k = apply_rope(q, k, cos, sin)
+
+            if i >= kv_align_start_layer:
+                kt, vt = kv_align_targets[i]
+                kf, vf = k.float(), v.float()
+                ktf, vtf = kt.detach().float(), vt.detach().float()
+                rk = ((kf - ktf).pow(2) * m_f).sum() / ((ktf.pow(2) * m_f).sum() + 1e-6)
+                rv = ((vf - vtf).pow(2) * m_f).sum() / ((vtf.pow(2) * m_f).sum() + 1e-6)
+                layer_align = 0.5 * (rk + rv)
+            else:
+                layer_align = h_in.new_zeros((), dtype=torch.float32)
+
+            if kv_star is None:
+                kr = repeat_kv(k, attn.num_key_value_groups)
+                vr = repeat_kv(v, attn.num_key_value_groups)
+                out = F.scaled_dot_product_attention(q, kr, vr, is_causal=seqlen > 1)
+            else:
+                ks, vs = kv_star[i]
+                out = self._eq_attn_fn(q, k, v, ks, vs, attn.num_key_value_groups, attn.head_dim)
+            out = out.transpose(1, 2).contiguous().view(bsz, seqlen, attn.num_heads * attn.head_dim)
+            cur = residual + attn.o_proj(out)
+            cur = cur + layer.mlp(layer.post_attention_layernorm(cur))
+            return cur, layer_align
+
         def _body_with_align(h_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             cur = h_in
             align_sum = h_in.new_zeros((), dtype=torch.float32)
             for i, layer in enumerate(self.base.layers):
-                residual = cur
-                hn = layer.input_layernorm(cur)
-                attn = layer.self_attn
-                bsz, seqlen, _ = hn.shape
-                q = attn.q_proj(hn).view(bsz, seqlen, attn.num_heads, attn.head_dim).transpose(1, 2)
-                k = attn.k_proj(hn).view(bsz, seqlen, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
-                v = attn.v_proj(hn).view(bsz, seqlen, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
-                cos, sin = attn.rotary_emb(v, pos)
-                q, k = apply_rope(q, k, cos, sin)
-
-                if i >= kv_align_start_layer:
-                    kt, vt = kv_align_targets[i]
-                    kf, vf = k.float(), v.float()
-                    ktf, vtf = kt.detach().float(), vt.detach().float()
-                    rk = ((kf - ktf).pow(2) * m_f).sum() / ((ktf.pow(2) * m_f).sum() + 1e-6)
-                    rv = ((vf - vtf).pow(2) * m_f).sum() / ((vtf.pow(2) * m_f).sum() + 1e-6)
-                    align_sum = align_sum + 0.5 * (rk + rv)
-
-                if kv_star is None:
-                    kr = repeat_kv(k, attn.num_key_value_groups)
-                    vr = repeat_kv(v, attn.num_key_value_groups)
-                    out = F.scaled_dot_product_attention(q, kr, vr, is_causal=seqlen > 1)
-                else:
-                    ks, vs = kv_star[i]
-                    out = self._eq_attn_fn(q, k, v, ks, vs, attn.num_key_value_groups, attn.head_dim)
-                out = out.transpose(1, 2).contiguous().view(bsz, seqlen, attn.num_heads * attn.head_dim)
-                cur = residual + attn.o_proj(out)
-                cur = cur + layer.mlp(layer.post_attention_layernorm(cur))
+                cur, la = _layer_with_align(layer, i, cur)
+                align_sum = align_sum + la
             return cur, align_sum / n_aligned
 
         if ckpt_mode == "loop":
             f_out, l_align = checkpoint(_body_with_align, z, use_reentrant=False)
+        elif ckpt_mode == "layer":
+            cur = z
+            align_sum = z.new_zeros((), dtype=torch.float32)
+            for i, layer in enumerate(self.base.layers):
+                cur, la = checkpoint(_layer_with_align, layer, i, cur, use_reentrant=False)
+                align_sum = align_sum + la
+            f_out, l_align = cur, align_sum / n_aligned
         else:
             f_out, l_align = _body_with_align(z)
 

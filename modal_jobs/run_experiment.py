@@ -60,7 +60,7 @@ PRESETS: dict[str, dict] = {
             "--model alfiwillianz/Nanbeige4.3-3B-Abliterated --mode full "
             "--steps 4500 --seq-len 1024 --batch-size 2 --grad-accum 2 "
             "--data-profile balanced_v6 --optimizer muon --scheduler onecycle "
-            "--lr 4e-5 --l2sp 0.05 --l2sp-min 0.005 --ckpt-mode loop "
+            "--lr 4e-5 --l2sp 0.05 --l2sp-min 0.005 --ckpt-mode layer "
             "--kv-commit-loop 1 --kv-split-layer 10 --kv-ema-alpha 0.0 "
             "--k-choices 2,3,4 --w-k2-aux 0.30 --w-mono 0.50 --mono-margin 0.15 "
             "--spring-anchor-kmax --ar-kv-init 0.15 --ar-kv-start 0.0 --ar-kv-max 1.0 "
@@ -199,8 +199,10 @@ def run_deq_h100(
         "--mlflow-run",
         run_name,
     ]
-    _run(cmd_train)
-    vol.commit()
+    try:
+        _run(cmd_train)
+    finally:
+        vol.commit()
 
     ckpt = out_dir / "latest_weights.pt"
     if not run_bench or not ckpt.exists():
