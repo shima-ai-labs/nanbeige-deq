@@ -70,22 +70,47 @@ def ar_generate_adaptive_single(
 
 
 @torch.no_grad()
-def eval_alpaca_adaptive(wrapper: DEQWrapper, tok, taus: list[float], n_nt: int = 48, n_th: int = 32, K_max: int = 2) -> dict:
+def cache_teacher_alpaca(teacher, tok, n_nt: int = 48, n_th: int = 32) -> list[tuple[bool, torch.Tensor, torch.Tensor]]:
     ds = load_dataset("mlabonne/harmless_alpaca", split="test")
     rows = [ds[i] for i in range(min(n_nt + n_th, len(ds)))]
+    t_wrap = DEQWrapper(teacher, rank=0, mode="full", teacher_model=teacher, use_init_proj=False)
     cached = []
     for i, r in enumerate(rows):
         txt = r.get("text") or r.get("instruction") or ""
         ids = format_prompt(tok, txt, enable_thinking=(i >= n_nt))[:128]
         t_ids = torch.tensor([ids], dtype=torch.long, device="cuda")
-        _, lg_T = wrapper.teacher_forward(t_ids)
-        cached.append((i < n_nt, t_ids, lg_T[0].float().cpu()))
+        _, lg_T = t_wrap.teacher_forward(t_ids)
+        cached.append((i < n_nt, t_ids.cpu(), lg_T[0].float().cpu()))
+    return cached
+
+
+@torch.no_grad()
+def eval_alpaca_adaptive(
+    wrapper: DEQWrapper,
+    tok,
+    taus: list[float],
+    n_nt: int = 48,
+    n_th: int = 32,
+    K_max: int = 2,
+    cached: list[tuple[bool, torch.Tensor, torch.Tensor]] | None = None,
+) -> dict:
+    if cached is None:
+        ds = load_dataset("mlabonne/harmless_alpaca", split="test")
+        rows = [ds[i] for i in range(min(n_nt + n_th, len(ds)))]
+        cached = []
+        for i, r in enumerate(rows):
+            txt = r.get("text") or r.get("instruction") or ""
+            ids = format_prompt(tok, txt, enable_thinking=(i >= n_nt))[:128]
+            t_ids = torch.tensor([ids], dtype=torch.long, device="cuda")
+            _, lg_T = wrapper.teacher_forward(t_ids)
+            cached.append((i < n_nt, t_ids.cpu(), lg_T[0].float().cpu()))
 
     out = {}
     for tau in taus:
         label = f"tau={tau:.2f}" if tau > 0 else f"fixed_K={K_max}"
         kls_nt, kls_th, t1_nt, t1_th, exs, aks = [], [], [], [], [], []
-        for is_nt, t_ids, lg_T_cpu in cached:
+        for is_nt, t_ids_cpu, lg_T_cpu in cached:
+            t_ids = t_ids_cpu.to("cuda")
             lg_T = lg_T_cpu.to("cuda")
             p_T = F.softmax(lg_T, dim=-1)
             if tau > 0:
@@ -233,12 +258,19 @@ def main() -> None:
         except TypeError:
             return AutoModelForCausalLM.from_pretrained(mid, trust_remote_code=True, torch_dtype=torch.bfloat16).to("cuda")
 
-    student = _load(args.model)
+    # Load teacher alone first to cache Alpaca logits on CPU, then free VRAM before loading student (fits 24GB L4 easily!)
+    import gc
     teacher = _load(args.model)
-    wrapper = DEQWrapper(student, rank=rank, mode=mode, teacher_model=teacher, use_init_proj=has_init)
+    teacher.eval()
+    cached_alp = cache_teacher_alpaca(teacher, tok)
+    del teacher
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    student = _load(args.model)
+    wrapper = DEQWrapper(student, rank=rank, mode=mode, teacher_model=None, use_init_proj=has_init)
     wrapper.load_state_dict_deq(deq_state)
     student.eval()
-    teacher.eval()
     print(
         f"[early-exit-bench] kv_commit_loop={wrapper.kv_commit_loop}, kv_split_layer={getattr(wrapper, 'kv_split_layer', 0)}",
         flush=True,
@@ -250,7 +282,7 @@ def main() -> None:
         "kv_commit_loop": wrapper.kv_commit_loop,
         "kv_split_layer": getattr(wrapper, "kv_split_layer", 0),
         "k_max": args.k_max,
-        "alpaca_kl": eval_alpaca_adaptive(wrapper, tok, taus=taus, K_max=args.k_max),
+        "alpaca_kl": eval_alpaca_adaptive(wrapper, tok, taus=taus, K_max=args.k_max, cached=cached_alp),
         "arc_challenge": eval_arc_adaptive(wrapper, tok, taus=[t for t in taus if t in (0.0, 0.90, 0.95, 0.98)], n=args.arc_n, K_max=args.k_max),
         "gsm50": eval_gsm50_adaptive(wrapper, tok, taus=taus, n=args.gsm_n, K_max=args.k_max),
     }
