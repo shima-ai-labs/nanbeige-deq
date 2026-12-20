@@ -92,6 +92,30 @@ PRESETS: dict[str, dict] = {
         ),
         "bench_depths": "2,3,4",
         "run_early_exit": True,
+        "run_refusal": True,
+        "bench_step": 4500,
+    },
+    "v14_finish": {
+        "run_name": "v14-mixed-unaligned-mono-L1024",
+        "hf_repo": "spuun/nanbeige4.3-3b-deq-v14",
+        "train_args": (
+            "--model alfiwillianz/Nanbeige4.3-3B-Abliterated --mode full "
+            "--steps 3500 --seq-len 1024 --batch-size 2 --grad-accum 2 "
+            "--data-profile balanced_v6 --optimizer muon --scheduler onecycle "
+            "--lr 4e-5 --l2sp 0.05 --l2sp-min 0.005 --ckpt-mode layer --compile "
+            "--kv-commit-loop 1 --kv-split-layer 0 --kv-ema-alpha 0.0 "
+            "--k-choices 2,3 --w-k2-aux 0.30 --w-mono 0.50 --mono-margin 0.15 "
+            "--spring-anchor-kmax --ar-kv-init 0.15 --ar-kv-start 0.0 --ar-kv-max 1.0 "
+            "--w-k1-kl 0.25 --k1-conf-thresh 0.95 --k1-hard-cap 0.55 --w-k1-hard-cap 0.5 "
+            "--mixed-kv-commit --mixed-kv-prob 0.5 --mixed-tau-min 0.88 --mixed-tau-max 0.99 "
+            "--mixed-use-student-mask --w-kv-align 0.0 "
+            "--eval-every 500 --probe-every 1000 --save-every 1000 --hf-milestone-every 3500 "
+            "--mlflow-run-id e49cae01f5d941118f85d8448a0fc58a --hf-public"
+        ),
+        "bench_depths": "2,3",
+        "run_early_exit": True,
+        "run_refusal": False,
+        "bench_step": 3500,
     },
 }
 
@@ -190,7 +214,7 @@ def _log_bench_to_mlflow(run_name: str, out_dir: Path, step: int = 4500) -> None
     image=img,
     volumes={"/vol": vol},
     secrets=_SECRETS,
-    timeout=10500,  # 2h55m hard cap (~$12.50 max) so remaining $13.82 balance stays safely under ceiling
+    timeout=12600,  # 3.5h hard cap (~$15.60 max) safely inside remaining $16.54 budget
 )
 def run_deq_h100(
     run_name: str,
@@ -199,6 +223,8 @@ def run_deq_h100(
     bench_depths: str = "2,3,4",
     run_bench: bool = True,
     run_early_exit: bool = True,
+    run_refusal: bool = True,
+    bench_step: int = 4500,
 ) -> None:
     import json
     import torch
@@ -246,24 +272,26 @@ def run_deq_h100(
         ]
     )
 
-    # 3. Extended Bench: GSM8K@1024 for K=2,3,4 + all 9/9 refusal/compliance splits at K=2
+    # 3. Extended Bench: optional 9/9 refusal splits at K=2 + GSM8K@1024 for bench_depths
     ext_out = out_dir / "bench_extended_report.json"
-    _run(
-        [
-            sys.executable,
-            "/root/nanbeige-deq/scripts/bench_extended.py",
-            "--ckpt",
-            str(ckpt),
-            "--only-refusal",
-            "--max-think-tokens",
-            "2048",
-            "--out",
-            str(ext_out),
-            "--hf-repo",
-            hf_repo,
-        ]
-    )
-    # Also add K=2,3,4 GSM8K@1024 into bench_extended_report.json
+    if run_refusal:
+        _run(
+            [
+                sys.executable,
+                "/root/nanbeige-deq/scripts/bench_extended.py",
+                "--ckpt",
+                str(ckpt),
+                "--only-refusal",
+                "--max-think-tokens",
+                "2048",
+                "--out",
+                str(ext_out),
+                "--hf-repo",
+                hf_repo,
+            ]
+        )
+    # Add GSM8K@1024 across bench_depths into bench_extended_report.json
+    depth_tuple = tuple(int(x) for x in bench_depths.split(",") if x.strip())
     _run(
         [
             sys.executable,
@@ -277,9 +305,10 @@ def run_deq_h100(
                 f"ckpt = {str(ckpt)!r}\n"
                 f"out_p = Path({str(ext_out)!r})\n"
                 f"hf_repo = {hf_repo!r}\n"
-                "rep = json.loads(out_p.read_text(encoding='utf-8'))\n"
+                "rep = json.loads(out_p.read_text(encoding='utf-8')) if out_p.exists() else {'ckpt': ckpt}\n"
                 "pl = torch.load(ckpt, map_location='cpu')\n"
                 "ds = pl['deq']\n"
+                "rep['step'] = pl.get('step')\n"
                 "mid = 'alfiwillianz/Nanbeige4.3-3B-Abliterated'\n"
                 "tok = AutoTokenizer.from_pretrained(mid, trust_remote_code=True)\n"
                 "try:\n"
@@ -289,7 +318,7 @@ def run_deq_h100(
                 "w = DEQWrapper(st, rank=int(ds.get('rank', 0)), mode=ds.get('mode', 'full'), use_init_proj=ds.get('init_proj') is not None)\n"
                 "w.load_state_dict_deq(ds)\n"
                 "st.eval()\n"
-                "for K in (2, 3, 4):\n"
+                f"for K in {depth_tuple!r}:\n"
                 "    r = run_gsm8k(w, tok, n=100, K=K, max_new=1024, teacher_mode=False)\n"
                 "    print(f'  [K={K}] GSM8K@1024: {r}', flush=True)\n"
                 "    rep[f'deq_k{K}_gsm8k_1024'] = r\n"
@@ -317,7 +346,7 @@ def run_deq_h100(
             ]
         )
 
-    _log_bench_to_mlflow(run_name, out_dir)
+    _log_bench_to_mlflow(run_name, out_dir, step=bench_step)
     vol.commit()
     print(f"\n=== ALL {run_name} COMPLETE ===", flush=True)
 
@@ -336,7 +365,9 @@ def main(
     repo = hf_repo or cfg["hf_repo"]
     targs = train_args or cfg["train_args"]
     ee = run_early_exit and cfg.get("run_early_exit", True)
-    print(f"[local] launching Modal H100 job: run={rn} -> hf={repo} (early_exit={ee})", flush=True)
+    rr = cfg.get("run_refusal", True)
+    bs = int(cfg.get("bench_step", 4500))
+    print(f"[local] launching Modal H100 job: run={rn} -> hf={repo} (early_exit={ee}, refusal={rr}, step={bs})", flush=True)
     run_deq_h100.remote(
         run_name=rn,
         hf_repo=repo,
@@ -344,4 +375,6 @@ def main(
         bench_depths=cfg.get("bench_depths", "2,3,4"),
         run_bench=run_bench,
         run_early_exit=ee,
+        run_refusal=rr,
+        bench_step=bs,
     )

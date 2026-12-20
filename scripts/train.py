@@ -152,6 +152,7 @@ def main() -> None:
     ap.add_argument("--mlflow-uri", default=None, help="Optional MLflow tracking URI (or set MLFLOW_TRACKING_URI)")
     ap.add_argument("--mlflow-exp", default="nanbeige-deq", help="MLflow experiment name")
     ap.add_argument("--mlflow-run", default=None, help="MLflow run name")
+    ap.add_argument("--mlflow-run-id", default=None, help="Existing MLflow run_id to resume appending metrics into")
     ap.add_argument("--skip-final-eval", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -239,7 +240,14 @@ def main() -> None:
         ]
 
     start_step = 0
-    resume_path = Path(args.resume) if args.resume else (out_dir / "latest.pt")
+    if args.resume:
+        resume_path = Path(args.resume)
+    elif (out_dir / "latest.pt").exists():
+        resume_path = out_dir / "latest.pt"
+    elif (out_dir / "latest_weights.pt").exists():
+        resume_path = out_dir / "latest_weights.pt"
+    else:
+        resume_path = out_dir / "latest.pt"
     if not resume_path.exists() and not args.init_from:
         pulled = maybe_pull_latest_hf(out_dir, args.hf_repo)
         if pulled is not None:
@@ -357,20 +365,27 @@ def main() -> None:
             mlflow.set_tracking_uri(mlflow_uri)
             mlflow.set_experiment(args.mlflow_exp)
             run_name = args.mlflow_run or (Path(args.hf_repo).name if args.hf_repo else f"deq-{args.mode}")
-            try:
-                mlflow.start_run(run_name=run_name, log_system_metrics=True)
-            except TypeError:
-                mlflow.start_run(run_name=run_name)
-            mlflow.log_params({k: str(v) for k, v in vars(args).items() if k not in ("mlflow_uri",)})
-            overview_md = (
-                f"### {run_name}\n"
-                f"- **Base:** `{args.model}` | **Mode:** `{args.mode}` (`L={args.seq_len}`, `bs={args.batch_size}x{args.grad_accum}`, `{args.steps}` steps)\n"
-                f"- **Optimizer:** `{args.optimizer}` (`lr={args.lr}`, `{args.scheduler}`, `l2sp={args.l2sp}`)\n"
-                f"- **DEQ:** `k_choices={args.k_choices}`, `lip_band=[{args.spring_min_lip}, {args.spring_target_lip}]`, "
-                f"`bridge_p={args.spring_bridge_prob}`, `w_drift={args.w_drift}`, `data={args.data_profile}`\n"
-                f"- **HF Repo:** `{args.hf_repo}`"
-            )
-            mlflow.set_tag("mlflow.note.content", overview_md)
+            if args.mlflow_run_id:
+                try:
+                    mlflow.start_run(run_id=args.mlflow_run_id, log_system_metrics=True)
+                except TypeError:
+                    mlflow.start_run(run_id=args.mlflow_run_id)
+                mlflow.set_tag("resumed_to_steps", str(args.steps))
+            else:
+                try:
+                    mlflow.start_run(run_name=run_name, log_system_metrics=True)
+                except TypeError:
+                    mlflow.start_run(run_name=run_name)
+                mlflow.log_params({k: str(v) for k, v in vars(args).items() if k not in ("mlflow_uri",)})
+                overview_md = (
+                    f"### {run_name}\n"
+                    f"- **Base:** `{args.model}` | **Mode:** `{args.mode}` (`L={args.seq_len}`, `bs={args.batch_size}x{args.grad_accum}`, `{args.steps}` steps)\n"
+                    f"- **Optimizer:** `{args.optimizer}` (`lr={args.lr}`, `{args.scheduler}`, `l2sp={args.l2sp}`)\n"
+                    f"- **DEQ:** `k_choices={args.k_choices}`, `lip_band=[{args.spring_min_lip}, {args.spring_target_lip}]`, "
+                    f"`bridge_p={args.spring_bridge_prob}`, `w_drift={args.w_drift}`, `data={args.data_profile}`\n"
+                    f"- **HF Repo:** `{args.hf_repo}`"
+                )
+                mlflow.set_tag("mlflow.note.content", overview_md)
             mlflow_client = mlflow
             print(f"[mlflow] logging to {mlflow_uri} (exp={args.mlflow_exp}, run={run_name}, system_metrics=on)", flush=True)
         except Exception as e:
