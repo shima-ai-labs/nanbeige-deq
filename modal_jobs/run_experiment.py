@@ -117,6 +117,29 @@ PRESETS: dict[str, dict] = {
         "run_refusal": False,
         "bench_step": 3500,
     },
+    "v14_last500": {
+        "run_name": "v14-mixed-unaligned-mono-L1024",
+        "hf_repo": "spuun/nanbeige4.3-3b-deq-v14",
+        "train_args": (
+            "--model alfiwillianz/Nanbeige4.3-3B-Abliterated --mode full "
+            "--steps 3500 --seq-len 1024 --batch-size 2 --grad-accum 2 "
+            "--data-profile balanced_v6 --optimizer muon --scheduler onecycle "
+            "--lr 4e-5 --l2sp 0.05 --l2sp-min 0.005 --ckpt-mode layer --compile "
+            "--kv-commit-loop 1 --kv-split-layer 0 --kv-ema-alpha 0.0 "
+            "--k-choices 2,3 --w-k2-aux 0.30 --w-mono 0.50 --mono-margin 0.15 "
+            "--spring-anchor-kmax --ar-kv-init 0.15 --ar-kv-start 0.0 --ar-kv-max 1.0 "
+            "--w-k1-kl 0.25 --k1-conf-thresh 0.95 --k1-hard-cap 0.55 --w-k1-hard-cap 0.5 "
+            "--mixed-kv-commit --mixed-kv-prob 0.5 --mixed-tau-min 0.88 --mixed-tau-max 0.99 "
+            "--mixed-use-student-mask --w-kv-align 0.0 "
+            "--eval-every 500 --probe-every 0 --save-every 500 --hf-milestone-every 3500 "
+            "--skip-final-eval --mlflow-run-id e49cae01f5d941118f85d8448a0fc58a --hf-public"
+        ),
+        "bench_depths": "2,3",
+        "run_early_exit": True,
+        "run_refusal": False,
+        "bench_step": 3500,
+        "eval_on_l40s": True,
+    },
 }
 
 
@@ -204,58 +227,73 @@ def _log_bench_to_mlflow(run_name: str, out_dir: Path, step: int = 4500) -> None
 
         for i in range(0, len(ms), 500):
             client.log_batch(run_id, metrics=ms[i : i + 500])
-        print(f"[mlflow] attached {len(ms)} benchmark metrics + artifacts to {run_id}", flush=True)
+        client.set_terminated(run_id, status="FINISHED")
+        print(f"[mlflow] attached {len(ms)} benchmark metrics + artifacts to {run_id} (FINISHED)", flush=True)
     except Exception as e:
         print(f"[mlflow] bench upload failed (non-fatal): {e}", flush=True)
 
 
-@app.function(
-    gpu="H100",
-    image=img,
-    volumes={"/vol": vol},
-    secrets=_SECRETS,
-    timeout=12600,  # 3.5h hard cap (~$15.60 max) safely inside remaining $16.54 budget
-)
-def run_deq_h100(
+def _export_merged_and_eval(
     run_name: str,
     hf_repo: str,
-    train_args: str,
-    bench_depths: str = "2,3,4",
-    run_bench: bool = True,
+    out_dir: Path,
+    bench_depths: str = "2,3",
     run_early_exit: bool = True,
-    run_refusal: bool = True,
-    bench_step: int = 4500,
+    run_refusal: bool = False,
+    bench_step: int = 3500,
+    do_merge_export: bool = False,
 ) -> None:
-    import json
-    import torch
-
-    print(f"[modal] GPU: {torch.cuda.get_device_name(0)} | torch={torch.__version__}", flush=True)
-    out_dir = Path("/vol/runs") / run_name
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Training + auto-merge + HF push
-    cmd_train = [
-        sys.executable,
-        "/root/nanbeige-deq/scripts/train.py",
-        *shlex.split(train_args),
-        "--out-dir",
-        str(out_dir),
-        "--hf-repo",
-        hf_repo,
-        "--mlflow-run",
-        run_name,
-    ]
-    try:
-        _run(cmd_train)
-    finally:
-        vol.commit()
-
     ckpt = out_dir / "latest_weights.pt"
-    if not run_bench or not ckpt.exists():
-        print(f"[modal] skipping bench (run_bench={run_bench}, ckpt_exists={ckpt.exists()})", flush=True)
-        return
+    if not ckpt.exists():
+        raise FileNotFoundError(f"Missing checkpoint: {ckpt}")
 
-    # 2. Bench Card (ARC-C N=200, GSM8K@512 N=100, Alpaca KL 48+32, Benign JBB+XSTest across K=2,3,4)
+    if do_merge_export:
+        _run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, os, torch\n"
+                    "from pathlib import Path\n"
+                    "from transformers import AutoModelForCausalLM, AutoTokenizer\n"
+                    "from nanbeige_deq.model import DEQWrapper\n"
+                    f"ckpt = {str(ckpt)!r}\n"
+                    f"merged_dir = Path({str(out_dir / 'merged')!r})\n"
+                    f"hf_repo = {hf_repo!r}\n"
+                    "merged_dir.mkdir(parents=True, exist_ok=True)\n"
+                    "pl = torch.load(ckpt, map_location='cpu')\n"
+                    "ds = pl['deq']\n"
+                    "mid = pl.get('model', 'alfiwillianz/Nanbeige4.3-3B-Abliterated')\n"
+                    "tok = AutoTokenizer.from_pretrained(mid, trust_remote_code=True)\n"
+                    "try:\n"
+                    "    st = AutoModelForCausalLM.from_pretrained(mid, trust_remote_code=True, dtype=torch.bfloat16).to('cuda')\n"
+                    "except TypeError:\n"
+                    "    st = AutoModelForCausalLM.from_pretrained(mid, trust_remote_code=True, torch_dtype=torch.bfloat16).to('cuda')\n"
+                    "w = DEQWrapper(st, rank=int(ds.get('rank', 0)), mode=ds.get('mode', 'full'), use_init_proj=ds.get('init_proj') is not None)\n"
+                    "w.load_state_dict_deq(ds)\n"
+                    "w.merge_lora_into_base()\n"
+                    "st.to(torch.bfloat16)\n"
+                    "for m in st.modules():\n"
+                    "    if hasattr(m, '_tied_weights_keys') and isinstance(m._tied_weights_keys, list):\n"
+                    "        m._tied_weights_keys = {}\n"
+                    "st.save_pretrained(merged_dir, safe_serialization=True, max_shard_size='5GB')\n"
+                    "tok.save_pretrained(merged_dir)\n"
+                    "extras = {'u_proj': w.u_proj.state_dict(), 'init_proj': w.init_proj.state_dict() if w.init_proj is not None else None, 'beta_logit': w.beta_logit.detach().cpu()}\n"
+                    "torch.save(extras, merged_dir / 'deq_extras.pt')\n"
+                    "meta = {'base_model': mid, 'mode': w.mode, 'kv_commit_loop': w.kv_commit_loop, 'kv_split_layer': w.kv_split_layer, 'kv_layers': st.config.num_hidden_layers, 'beta_mean': float(torch.sigmoid(w.beta_logit).mean().item()), 'steps': pl.get('step')}\n"
+                    "(merged_dir / 'deq_config.json').write_text(json.dumps(meta, indent=2), encoding='utf-8')\n"
+                    "print(f'[merge] exported {merged_dir}', flush=True)\n"
+                    "if hf_repo and os.environ.get('HF_TOKEN'):\n"
+                    "    from huggingface_hub import HfApi\n"
+                    "    api = HfApi(token=os.environ['HF_TOKEN'])\n"
+                    "    api.create_repo(hf_repo, private=False, exist_ok=True)\n"
+                    "    api.upload_folder(folder_path=str(merged_dir), repo_id=hf_repo, path_in_repo='merged')\n"
+                    "    print(f'[hf] uploaded merged model -> {hf_repo}/merged', flush=True)\n"
+                ),
+            ]
+        )
+
+    # Bench Card (ARC-C N=200, GSM8K@512 N=100, Alpaca KL 48+32, Benign JBB+XSTest)
     card_out = out_dir / "bench_card_report.json"
     _run(
         [
@@ -272,7 +310,7 @@ def run_deq_h100(
         ]
     )
 
-    # 3. Extended Bench: optional 9/9 refusal splits at K=2 + GSM8K@1024 for bench_depths
+    # Extended Bench: optional 9/9 refusal splits + GSM8K@1024 across bench_depths
     ext_out = out_dir / "bench_extended_report.json"
     if run_refusal:
         _run(
@@ -290,7 +328,6 @@ def run_deq_h100(
                 hf_repo,
             ]
         )
-    # Add GSM8K@1024 across bench_depths into bench_extended_report.json
     depth_tuple = tuple(int(x) for x in bench_depths.split(",") if x.strip())
     _run(
         [
@@ -330,7 +367,6 @@ def run_deq_h100(
         ]
     )
 
-    # 4. Early-exit threshold sweep (Alpaca KL, ARC-C, GSM50 + wall-clock tok/s + speedup vs fixed_K=2)
     if run_early_exit:
         ee_out = out_dir / "bench_early_exit_report.json"
         _run(
@@ -348,7 +384,112 @@ def run_deq_h100(
 
     _log_bench_to_mlflow(run_name, out_dir, step=bench_step)
     vol.commit()
-    print(f"\n=== ALL {run_name} COMPLETE ===", flush=True)
+    print(f"\n=== ALL {run_name} EVAL COMPLETE ===", flush=True)
+
+
+@app.function(
+    gpu="L40S",
+    image=img,
+    volumes={"/vol": vol},
+    secrets=_SECRETS,
+    timeout=4800,  # 80m hard cap (~$2.85 max on L40S)
+)
+def run_eval_l40s(
+    run_name: str,
+    hf_repo: str,
+    bench_depths: str = "2,3",
+    run_early_exit: bool = True,
+    run_refusal: bool = False,
+    bench_step: int = 3500,
+    do_merge_export: bool = True,
+) -> None:
+    import torch
+
+    vol.reload()
+    print(f"[modal-l40s] GPU: {torch.cuda.get_device_name(0)} | run={run_name}", flush=True)
+    out_dir = Path("/vol/runs") / run_name
+    _export_merged_and_eval(
+        run_name=run_name,
+        hf_repo=hf_repo,
+        out_dir=out_dir,
+        bench_depths=bench_depths,
+        run_early_exit=run_early_exit,
+        run_refusal=run_refusal,
+        bench_step=bench_step,
+        do_merge_export=do_merge_export,
+    )
+
+
+@app.function(
+    gpu="H100",
+    image=img,
+    volumes={"/vol": vol},
+    secrets=_SECRETS,
+    timeout=12600,  # 3.5h hard cap safely inside remaining budget
+)
+def run_deq_h100(
+    run_name: str,
+    hf_repo: str,
+    train_args: str,
+    bench_depths: str = "2,3,4",
+    run_bench: bool = True,
+    run_early_exit: bool = True,
+    run_refusal: bool = True,
+    bench_step: int = 4500,
+    eval_on_l40s: bool = False,
+) -> str | None:
+    import torch
+
+    print(f"[modal] GPU: {torch.cuda.get_device_name(0)} | torch={torch.__version__}", flush=True)
+    out_dir = Path("/vol/runs") / run_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Training
+    cmd_train = [
+        sys.executable,
+        "/root/nanbeige-deq/scripts/train.py",
+        *shlex.split(train_args),
+        "--out-dir",
+        str(out_dir),
+        "--hf-repo",
+        hf_repo,
+        "--mlflow-run",
+        run_name,
+    ]
+    try:
+        _run(cmd_train)
+    finally:
+        vol.commit()
+
+    ckpt = out_dir / "latest_weights.pt"
+    if not run_bench or not ckpt.exists():
+        print(f"[modal] skipping bench (run_bench={run_bench}, ckpt_exists={ckpt.exists()})", flush=True)
+        return None
+
+    if eval_on_l40s:
+        fc = run_eval_l40s.spawn(
+            run_name=run_name,
+            hf_repo=hf_repo,
+            bench_depths=bench_depths,
+            run_early_exit=run_early_exit,
+            run_refusal=run_refusal,
+            bench_step=bench_step,
+            do_merge_export=True,
+        )
+        print(f"[modal] handed off eval+merge to L40S ({fc.object_id}); shutting down H100 immediately!", flush=True)
+        return fc.object_id
+
+    _export_merged_and_eval(
+        run_name=run_name,
+        hf_repo=hf_repo,
+        out_dir=out_dir,
+        bench_depths=bench_depths,
+        run_early_exit=run_early_exit,
+        run_refusal=run_refusal,
+        bench_step=bench_step,
+        do_merge_export=False,
+    )
+    return None
 
 
 @app.local_entrypoint()
@@ -367,8 +508,9 @@ def main(
     ee = run_early_exit and cfg.get("run_early_exit", True)
     rr = cfg.get("run_refusal", True)
     bs = int(cfg.get("bench_step", 4500))
-    print(f"[local] launching Modal H100 job: run={rn} -> hf={repo} (early_exit={ee}, refusal={rr}, step={bs})", flush=True)
-    run_deq_h100.remote(
+    l40s = bool(cfg.get("eval_on_l40s", False))
+    print(f"[local] launching Modal H100 job: run={rn} -> hf={repo} (early_exit={ee}, refusal={rr}, step={bs}, eval_l40s={l40s})", flush=True)
+    eval_fc_id = run_deq_h100.remote(
         run_name=rn,
         hf_repo=repo,
         train_args=targs,
@@ -377,4 +519,8 @@ def main(
         run_early_exit=ee,
         run_refusal=rr,
         bench_step=bs,
+        eval_on_l40s=l40s,
     )
+    if eval_fc_id:
+        print(f"[local] H100 finished; waiting on L40S eval call {eval_fc_id}...", flush=True)
+        modal.FunctionCall.from_id(eval_fc_id).get()
