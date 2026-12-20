@@ -8,6 +8,7 @@ build/
 checkpoints/
 outputs/
 results/
+local_models/
 *.pt
 *.safetensors
 *.gguf
