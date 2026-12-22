@@ -90,6 +90,24 @@ See [BENCHMARKS_V6_GKD.md](BENCHMARKS_V6_GKD.md) for the complete 15/15 model-ca
 | **`v14`** *(unaligned+mono)* | **`tau=0.98`** | **32.2%** (`1.68`) | **0.3761** (`79.1/78.0%`) | **62.8%** (`1.37`) | 64.0% *(+12% vs fixed!)* | `18.23` *(L4: **`1.30×`**)* | **Peak ARC-C (`79.0%` — beats 44-KV teacher `78.5%`!)** at `20.5%` ARC exit |
 | **`v14`** *(unaligned+mono)* | **`fixed_K=2`** | 0.0% (`2.00`) | 0.3955 (`74.6/72.8%`) | 0.0% (`2.00`) | 52.0% | `14.07` *(L4: `1.00×`)* | **Zero crash:** `76.5%` ARC-C, `0/0%` benign; `K=3` jumps to `67%` GSM8K@1024 (`0` clip) & **`82.7%` Alpaca top-1** |
 
+### Structured Schema & Long-Context RULER (`32K / 64K / 128K`, exact BF16)
+
+Evaluated with the exact prompts, seeds, and parsers from [`shima-ai-labs/nanbeige-loopkv`](https://github.com/shima-ai-labs/nanbeige-loopkv/blob/main/scripts/bench_patched.py) (`scripts/bench_deq_alfi.py`; nominal 32K/64K/128K prompts tokenize to ~18.2K/36.2K/72.2K actual tokens). Both `v12` and `v14` were trained strictly at `L=1024` with zero long-context fine-tuning.
+
+| Model | KV Cut | JSON / XML Valid | RULER 32K (~18.2K tok) | RULER 64K (~36.2K tok) | RULER 128K (~72.2K tok) |
+|---|---:|---|---:|---:|---:|
+| **Stock 44-KV** *(ref)* | 1.0× | 50/50, 50/50 | **83.3%** | **94.4%** | **100.0%** |
+| **`v14` (`tau=0.95`, 22-KV)** | **2.0×** | **50/50, 49/50** *(96.7% K=1 exit)* | **75.0%** *(MN 91.7%, VT 100%, FK 33.3%)* | **41.7%** *(MN 25%, VT 0%, FK 100%)* | **11.1%** |
+| **`v12` (`fixed_K=2`, 22-KV)** | **2.0×** | **50/50, 50/50** | 63.9% *(MN 25%, VT 66.7%, FK 100%)* | 36.1% *(MN 8.3%, VT 33.3%, FK 66.7%)* | 0.0% |
+
+### Local 8 GB GPU Stress Test & Multi-Turn Agent Sandbox (RTX 4060 Laptop, Exact BF16)
+
+Using our zero-RoPE-bloat CUDA-Graph BF16 engine (`scripts/fast_infer.py`, `scripts/stress_test_early_exit.py`):
+- **Single-Needle NIAH (`567 → 3,684` tok):** `v14` (`tau=0.85`, `0.95`, `fixed_K=2`) went **12/12 (100%)** exact passkey recall inside 8 GB VRAM (`7.56 GB` peak, `2.78×` faster than 44-KV Base at 3.7K ctx).
+- **Long-Generation Stability (`640` tok):** `v14` at `tau=0.95` matched/beat 44-KV Base (`rep4 = 0.049–0.080` NT, `0.188` vs `0.184` TH @ `K=3`).
+- **Sandboxed Multi-Turn Native XML Tool-Calling Agent (`list_files`, `read_file`, `write_file`, `run_python`, `max_seq=3072`, `think=ON`):**
+  - `v14 (tau=0.95, 22-KV)` stayed inside 8 GB VRAM (`6.71 GB`, **`11.5–19.9 tok/s`**, `67–72%` K=1 exit, `100%` valid native XML + parallel tool calls, **`238s` total** across 3 tasks): cleanly solved `swe_bugfix` (`ALL_TESTS_PASSED`, 6 turns) and extracted all 3 correlated facts on `ctf_forensics` in 3 turns (vs Base spilling WDDM VRAM at `6.98 GB` → `1.56–3.99 tok/s`, **`1,368s` total = `5.7×` slower**).
+
 ---
 
 ## Quickstart (RTX PRO 6000 96 GB / Molab / A100)
