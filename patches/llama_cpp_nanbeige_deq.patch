@@ -1,0 +1,724 @@
+diff --git a/conversion/nanbeige.py b/conversion/nanbeige.py
+index a5b269a..66bcc5b 100644
+--- a/conversion/nanbeige.py
++++ b/conversion/nanbeige.py
+@@ -1,5 +1,8 @@
+ from __future__ import annotations
+ 
++import json
++import torch
++
+ from .base import ModelBase, gguf, logger
+ from .llama import LlamaModel
+ 
+@@ -10,6 +13,9 @@ class NanbeigeModel(LlamaModel):
+     model_arch = gguf.MODEL_ARCH.NANBEIGE
+     undo_permute = True
+ 
++    def _has_deq_extras(self) -> bool:
++        return (self.dir_model / "deq_config.json").exists() and (self.dir_model / "deq_extras.pt").exists()
++
+     def set_gguf_parameters(self):
+         super().set_gguf_parameters()
+         hparams = self.hparams
+@@ -23,3 +29,33 @@ class NanbeigeModel(LlamaModel):
+         skip_loop_final_norm = bool(hparams.get("skip_loop_final_norm", False))
+         self.gguf_writer.add_skip_loop_final_norm(skip_loop_final_norm)
+         logger.info(f"gguf: skip_loop_final_norm = {skip_loop_final_norm}")
++
++        if self._has_deq_extras():
++            deq_cfg = json.loads((self.dir_model / "deq_config.json").read_text(encoding="utf-8"))
++            kv_commit_loop = int(deq_cfg.get("kv_commit_loop", 1))
++            exit_conf = float(deq_cfg.get("exit_conf", 0.95))
++            self.gguf_writer.add_deq_kv_commit_loop(kv_commit_loop)
++            self.gguf_writer.add_deq_exit_conf(exit_conf)
++            logger.info(f"gguf: deq.kv_commit_loop = {kv_commit_loop}")
++            logger.info(f"gguf: deq.exit_conf = {exit_conf}")
++
++    def prepare_tensors(self):
++        super().prepare_tensors()
++
++        if not self._has_deq_extras():
++            return
++
++        extras = torch.load(self.dir_model / "deq_extras.pt", map_location="cpu", weights_only=False)
++
++        u_w = extras["u_proj"]["weight"].detach().to(torch.float32).contiguous().numpy()
++        self.gguf_writer.add_tensor("deq_u_proj.weight", u_w, raw_dtype=gguf.GGMLQuantizationType.F32)
++        logger.info(f"deq_u_proj.weight,             F32, shape = {tuple(reversed(u_w.shape))}")
++
++        if extras.get("init_proj") is not None:
++            init_w = extras["init_proj"]["weight"].detach().to(torch.float32).contiguous().numpy()
++            self.gguf_writer.add_tensor("deq_init_proj.weight", init_w, raw_dtype=gguf.GGMLQuantizationType.F32)
++            logger.info(f"deq_init_proj.weight,          F32, shape = {tuple(reversed(init_w.shape))}")
++
++        beta_w = torch.sigmoid(extras["beta_logit"].detach().to(torch.float32)).contiguous().numpy()
++        self.gguf_writer.add_tensor("deq_beta.weight", beta_w, raw_dtype=gguf.GGMLQuantizationType.F32)
++        logger.info(f"deq_beta.weight,               F32, shape = {tuple(reversed(beta_w.shape))}, mean = {float(beta_w.mean()):.4f}")
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 1ab6ae9..eb408b5 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -159,6 +159,8 @@ class Keys:
+         FULL_ATTENTION_INTERVAL           = "{arch}.full_attention_interval"
+         NUM_LOOPS                         = "{arch}.num_loops"
+         SKIP_LOOP_FINAL_NORM              = "{arch}.skip_loop_final_norm"
++        DEQ_KV_COMMIT_LOOP                = "{arch}.deq.kv_commit_loop"
++        DEQ_EXIT_CONF                     = "{arch}.deq.exit_conf"
+         HASH_LAYER_COUNT                  = "{arch}.hash_layer_count"
+         ACTIVATION_SPARSITY_SCALE         = "{arch}.activation_sparsity_scale"
+         ALTUP_ACTIVE_IDX                  = "{arch}.altup.active_idx"
+@@ -841,6 +843,9 @@ class MODEL_TENSOR(IntEnum):
+     DENSE_3_OUT          = auto() # embeddinggemma 3_Dense
+     OUTPUT_NORM          = auto()
+     OUTPUT_RES_QUERY     = auto()
++    DEQ_U_PROJ           = auto()
++    DEQ_INIT_PROJ        = auto()
++    DEQ_BETA             = auto()
+     HC_HEAD_FN           = auto()
+     HC_HEAD_BASE         = auto()
+     HC_HEAD_SCALE        = auto()
+@@ -1882,6 +1887,9 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
+     MODEL_TENSOR.MASKED_EMBD_ORDERING:      "masked_embd_ordering",
+     MODEL_TENSOR.POS_EMBD:                  "position_embd",
+     MODEL_TENSOR.OUTPUT_NORM:               "output_norm",
++    MODEL_TENSOR.DEQ_U_PROJ:                "deq_u_proj",
++    MODEL_TENSOR.DEQ_INIT_PROJ:             "deq_init_proj",
++    MODEL_TENSOR.DEQ_BETA:                  "deq_beta",
+     MODEL_TENSOR.OUTPUT:                    "output",
+     MODEL_TENSOR.OUTPUT_RES_QUERY:          "output_res_query",
+     MODEL_TENSOR.HRM_Z_L_INIT:              "hrm.z_l_init",
+@@ -7421,6 +7429,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.TOKEN_EMBD,
+         MODEL_TENSOR.OUTPUT_NORM,
+         MODEL_TENSOR.OUTPUT,
++        MODEL_TENSOR.DEQ_U_PROJ,
++        MODEL_TENSOR.DEQ_INIT_PROJ,
++        MODEL_TENSOR.DEQ_BETA,
+         MODEL_TENSOR.ROPE_FREQS,
+         MODEL_TENSOR.ATTN_NORM,
+         MODEL_TENSOR.ATTN_Q,
+diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
+index 6c46a1d..5fa5c69 100644
+--- a/gguf-py/gguf/gguf_writer.py
++++ b/gguf-py/gguf/gguf_writer.py
+@@ -1052,6 +1052,12 @@ class GGUFWriter:
+     def add_skip_loop_final_norm(self, value: bool) -> None:
+         self.add_bool(Keys.LLM.SKIP_LOOP_FINAL_NORM.format(arch=self.arch), value)
+ 
++    def add_deq_kv_commit_loop(self, value: int) -> None:
++        self.add_int32(Keys.LLM.DEQ_KV_COMMIT_LOOP.format(arch=self.arch), value)
++
++    def add_deq_exit_conf(self, value: float) -> None:
++        self.add_float32(Keys.LLM.DEQ_EXIT_CONF.format(arch=self.arch), value)
++
+     def add_interleave_moe_layer_step(self, value: int) -> None:
+         self.add_uint32(Keys.LLM.INTERLEAVE_MOE_LAYER_STEP.format(arch=self.arch), value)
+ 
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index a403a45..f84d300 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -296,6 +296,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_FULL_ATTENTION_INTERVAL,           "%s.full_attention_interval"           },
+     { LLM_KV_NUM_LOOPS,                         "%s.num_loops"                         },
+     { LLM_KV_SKIP_LOOP_FINAL_NORM,              "%s.skip_loop_final_norm"              },
++    { LLM_KV_DEQ_KV_COMMIT_LOOP,                "%s.deq.kv_commit_loop"                },
++    { LLM_KV_DEQ_EXIT_CONF,                     "%s.deq.exit_conf"                     },
+     { LLM_KV_HRM_LAYERS_PER_STACK,              "%s.hrm.layers_per_stack"              },
+     { LLM_KV_HRM_H_CYCLES,                      "%s.hrm.h_cycles"                      },
+     { LLM_KV_HRM_L_CYCLES,                      "%s.hrm.l_cycles"                      },
+@@ -560,6 +562,9 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_OUTPUT_NORM_LFM2,                       "token_embd_norm" }, // fix for wrong tensor name
+     { LLM_TENSOR_OUTPUT,                                 "output" },
+     { LLM_TENSOR_OUTPUT_RES_QUERY,                       "output_res_query" },
++    { LLM_TENSOR_DEQ_U_PROJ,                             "deq_u_proj" },
++    { LLM_TENSOR_DEQ_INIT_PROJ,                          "deq_init_proj" },
++    { LLM_TENSOR_DEQ_BETA,                               "deq_beta" },
+     { LLM_TENSOR_ROPE_FREQS,                             "rope_freqs" },
+     { LLM_TENSOR_HRM_Z_L_INIT,                           "hrm.z_l_init" },
+     { LLM_TENSOR_ATTN_NORM,                              "blk.%d.attn_norm" },
+@@ -1033,6 +1038,9 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_OUTPUT_NORM,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_OUTPUT_NORM_LFM2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_OUTPUT_RES_QUERY,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DEQ_U_PROJ,                 {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DEQ_INIT_PROJ,              {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DEQ_BETA,                   {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_DEC_OUTPUT_NORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_ENC_OUTPUT_NORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_ROPE_FREQS,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ROPE}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 196b0a6..d3ec80b 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -300,6 +300,8 @@ enum llm_kv {
+     LLM_KV_FULL_ATTENTION_INTERVAL,
+     LLM_KV_NUM_LOOPS,
+     LLM_KV_SKIP_LOOP_FINAL_NORM,
++    LLM_KV_DEQ_KV_COMMIT_LOOP,
++    LLM_KV_DEQ_EXIT_CONF,
+     LLM_KV_HRM_LAYERS_PER_STACK,
+     LLM_KV_HRM_H_CYCLES,
+     LLM_KV_HRM_L_CYCLES,
+@@ -569,6 +571,9 @@ enum llm_tensor {
+     LLM_TENSOR_OUTPUT_NORM,
+     LLM_TENSOR_OUTPUT_NORM_LFM2, // fix for wrong tensor name
+     LLM_TENSOR_OUTPUT_RES_QUERY,
++    LLM_TENSOR_DEQ_U_PROJ,
++    LLM_TENSOR_DEQ_INIT_PROJ,
++    LLM_TENSOR_DEQ_BETA,
+     LLM_TENSOR_ROPE_FREQS,
+     LLM_TENSOR_ROPE_FACTORS_LONG,
+     LLM_TENSOR_ROPE_FACTORS_SHORT,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 53b40d6..0a9e41d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -694,6 +694,15 @@ llama_context::~llama_context() {
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
++    if (deq_n_decode_tokens > 0) {
++        const double exit_pct = 100.0 * double(deq_n_early_exits) / double(deq_n_decode_tokens);
++        const double avg_k    = 2.0 - double(deq_n_early_exits) / double(deq_n_decode_tokens);
++        LLAMA_LOG_INFO("%s: nanbeige-deq adaptive exit: %lld / %lld tokens at K=1 (%.1f%%, avg_k = %.3f)\n",
++                __func__, (long long) deq_n_early_exits, (long long) deq_n_decode_tokens, exit_pct, avg_k);
++        std::fprintf(stderr, "[nanbeige-deq] adaptive exit: %lld / %lld tokens at K=1 (%.1f%%, avg_k = %.3f)\n",
++                (long long) deq_n_early_exits, (long long) deq_n_decode_tokens, exit_pct, avg_k);
++    }
++
+     // the MoE cache reads its counters from the devices
+     moe_cache.reset();
+ 
+@@ -2144,24 +2153,23 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
+-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+-    if (mctx && !mctx->apply()) {
+-        LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+-        ret = GGML_STATUS_FAILED;
+-        return nullptr;
+-    }
+-
++llm_graph_result * llama_context::run_ubatch_graph(
++        const llama_ubatch & ubatch,
++            llm_graph_type   gtype,
++    llama_memory_context_i * mctx,
++                   int32_t   deq_pass,
++             const float   * deq_z_in,
++                     float   deq_mix,
++               ggml_status & ret) {
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
++    const auto gparams = graph_params(res, ubatch, mctx, gtype, deq_pass);
+ 
+     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+-
+         n_reused++;
+     } else {
+         gf_res_prev_active = nullptr;
+@@ -2170,8 +2178,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         ggml_backend_sched_reset(sched.get());
+         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+ 
+-        //const auto t_start_us = ggml_time_us();
+-
+         try {
+             gf = model.build_graph(gparams);
+         } catch (const std::exception & err) {
+@@ -2179,8 +2185,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             gf = nullptr;
+         }
+ 
+-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+-
+         if (!gf) {
+             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+             ret = GGML_STATUS_FAILED;
+@@ -2189,7 +2193,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+-            // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
+             if (moe_cache) {
+                 moe_cache->borrow_invalidate();
+             }
+@@ -2202,16 +2205,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+     // set the input data for the input tensors
+     {
+-        //const auto t_start_us = ggml_time_us();
+-
+-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+-        // the previous graph may still read the device input
+         if (ubatch.has_embd() && cparams.embeddings_input_dev) {
+             ggml_backend_sched_synchronize(sched.get());
+         }
+         res->set_inputs(&ubatch);
+-
+-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
++        if (res->get_deq_z_in() != nullptr) {
++            if (deq_z_in != nullptr) {
++                ggml_backend_tensor_set(res->get_deq_z_in(), deq_z_in, 0, model.hparams.n_embd * sizeof(float));
++            } else if (deq_z1_host.size() != model.hparams.n_embd) {
++                // Ensure z_in buffer contains finite zeros on first Pass 0 (0.0 * NaN = NaN guard)
++                deq_z1_host.assign(model.hparams.n_embd, 0.0f);
++                ggml_backend_tensor_set(res->get_deq_z_in(), deq_z1_host.data(), 0, model.hparams.n_embd * sizeof(float));
++            }
++        }
++        if (res->get_deq_mix() != nullptr) {
++            ggml_backend_tensor_set(res->get_deq_mix(), &deq_mix, 0, sizeof(float));
++        }
+     }
+ 
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+@@ -2226,6 +2235,53 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     return res;
+ }
+ 
++llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++    if (mctx && !mctx->apply()) {
++        LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
++        ret = GGML_STATUS_FAILED;
++        return nullptr;
++    }
++
++    const bool deq_adaptive =
++        ubatch.n_tokens == 1 &&
++        n_outputs == 1 &&
++        mctx != nullptr &&
++        (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
++        model.is_deq_adaptive();
++
++    if (!deq_adaptive) {
++        return run_ubatch_graph(ubatch, gtype, mctx, -1, nullptr, 0.0f, ret);
++    }
++
++    // Nanbeige-DEQ adaptive Pass 0 (mix=0.0 -> z_0): commits KV(z_0), computes logits_1, z_1, and 4-byte max_softmax conf
++    auto * res0 = run_ubatch_graph(ubatch, gtype, mctx, 0, nullptr, 0.0f, ret);
++    if (!res0) {
++        return nullptr;
++    }
++
++    ggml_backend_sched_synchronize(sched.get());
++
++    ggml_tensor * t_conf = res0->get_deq_conf();
++    GGML_ASSERT(t_conf != nullptr);
++    float conf = 0.0f;
++    ggml_backend_tensor_get(t_conf, &conf, 0, sizeof(float));
++
++    deq_n_decode_tokens++;
++    if (conf >= model.deq_exit_conf_effective()) {
++        deq_n_early_exits++;
++        return res0;
++    }
++
++    // Adaptive Pass 1 (mix=1.0 -> z_1, REUSING THE EXACT SAME GRAPH & CUDA GRAPH!): overwrites same KV slot with KV(z_1), computes logits_2
++    ggml_tensor * t_z1 = res0->get_embd();
++    GGML_ASSERT(t_z1 != nullptr);
++    const size_t n_embd = model.hparams.n_embd;
++    deq_z1_host.resize(n_embd);
++    ggml_backend_tensor_get(t_z1, deq_z1_host.data(), 0, n_embd * sizeof(float));
++
++    return run_ubatch_graph(ubatch, gtype, mctx, 0, deq_z1_host.data(), 1.0f, ret);
++}
++
+ int llama_context::encode(const llama_batch_ext & batch_inp) {
+     if (batch_inp.tokens.empty()) {
+         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+@@ -3463,7 +3519,8 @@ llm_graph_params llama_context::graph_params(
+                         llm_graph_result * res,
+                       const llama_ubatch & ubatch,
+             const llama_memory_context_i * mctx,
+-                          llm_graph_type   gtype) const {
++                          llm_graph_type   gtype,
++                                 int32_t   deq_pass) const {
+     return {
+         /*.model       =*/ &model,
+         /*.cparams     =*/ cparams,
+@@ -3485,6 +3542,7 @@ llm_graph_params llama_context::graph_params(
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+         /*.res         =*/ res,
++        /*.deq_pass    =*/ deq_pass,
+     };
+ }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3a6bb23..c095f04 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -302,11 +302,21 @@ public:
+ private:
+     llm_graph_result * get_gf_res_prev();
+ 
++    llm_graph_result * run_ubatch_graph(
++                      const llama_ubatch & ubatch,
++                          llm_graph_type   gtype,
++                  llama_memory_context_i * mctx,
++                                 int32_t   deq_pass,
++                           const float   * deq_z_in,
++                                   float   deq_mix,
++                             ggml_status & ret);
++
+     llm_graph_params graph_params(
+                         llm_graph_result * res,
+                       const llama_ubatch & ubatch,
+             const llama_memory_context_i * mctx,
+-                          llm_graph_type   gtype) const;
++                          llm_graph_type   gtype,
++                                 int32_t   deq_pass = -1) const;
+ 
+     llm_graph_cb graph_get_cb() const;
+ 
+@@ -547,4 +557,9 @@ private:
+     mutable int32_t n_eval   = 0; // number of eval calls
+ 
+     mutable int32_t n_reused = 0; // number of times the previous graph was reused
++
++    // Nanbeige-DEQ adaptive early-exit scratch & counters
++    std::vector<float> deq_z1_host;
++    int64_t deq_n_decode_tokens = 0;
++    int64_t deq_n_early_exits   = 0;
+ };
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 21967fd..cc1f773 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1632,6 +1632,9 @@ void llm_graph_result::reset() {
+     t_embd_pooled = nullptr;
+     t_embd_span   = nullptr;
+     t_h_nextn     = nullptr;
++    t_deq_conf    = nullptr;
++    t_deq_z_in    = nullptr;
++    t_deq_mix     = nullptr;
+ 
+     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
+     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+@@ -1689,6 +1692,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+     if (t_h_nextn != nullptr) {
+         ggml_set_output(t_h_nextn);
+     }
++    if (t_deq_conf != nullptr) {
++        ggml_set_output(t_deq_conf);
++    }
+     {
+         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
+         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
+@@ -1812,6 +1818,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     samplers         (params.samplers),
+     cb_func          (params.cb),
+     res              (params.res),
++    deq_pass         (params.deq_pass),
+     ctx0             (res->get_ctx()),
+     gf               (res->get_gf()) {
+         res->set_params(params);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4b4ab83..af589e3 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -934,6 +934,9 @@ struct llm_graph_params {
+ 
+     llm_graph_result * res;
+ 
++    // Nanbeige-DEQ pass selector: -1 = unified K-loop, 0 = adaptive Pass 0 (Loop 0 + conf), 1 = adaptive Pass 1 (Loop 1)
++    int32_t deq_pass = -1;
++
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
+@@ -1011,7 +1014,8 @@ struct llm_graph_params {
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
+             loras == other.loras &&
+-            cross == other.cross;
++            cross == other.cross &&
++            deq_pass == other.deq_pass;
+     }
+ };
+ 
+@@ -1033,6 +1037,9 @@ public:
+     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
+     ggml_tensor * get_embd_span()   const { return t_embd_span; }
+     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
++    ggml_tensor * get_deq_conf()    const { return t_deq_conf; }
++    ggml_tensor * get_deq_z_in()    const { return t_deq_z_in; }
++    ggml_tensor * get_deq_mix()     const { return t_deq_mix; }
+ 
+     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
+ 
+@@ -1075,6 +1082,9 @@ public:
+     ggml_tensor * t_embd_pooled = nullptr;
+     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
+     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
++    ggml_tensor * t_deq_conf    = nullptr; // [1, 1] F32 max(softmax(logits_1)) for Nanbeige-DEQ adaptive exit
++    ggml_tensor * t_deq_z_in    = nullptr; // [n_embd, 1] F32 z_1 input for Nanbeige-DEQ Pass 1
++    ggml_tensor * t_deq_mix     = nullptr; // [1, 1] F32 pass selector (0.0 = Pass 0 z_0, 1.0 = Pass 1 z_in)
+ 
+     std::vector<ggml_tensor *> t_layer_inp;
+ 
+@@ -1196,6 +1206,8 @@ struct llm_graph_context {
+ 
+     llm_graph_result * res;
+ 
++    const int32_t deq_pass;
++
+     ggml_context * ctx0 = nullptr;
+     ggml_cgraph  * gf   = nullptr;
+ 
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 68d295d..9736e9b 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1108,6 +1108,10 @@ struct llama_model {
+     // apply Hadamard transform to the lightning indexer keys
+     virtual bool lid_k_hdmd() const { return false; }
+ 
++    // Nanbeige-DEQ O(1)-KV & adaptive early-exit hooks
++    virtual bool  is_deq_adaptive() const { return false; }
++    virtual float deq_exit_conf_effective() const { return 0.0f; }
++
+     ggml_cgraph * build_graph(const llm_graph_params & params) const;
+ 
+     virtual void load_stats  (llama_model_loader & ml) = 0;
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index d154a76..e854deb 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -340,6 +340,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+         quantize &= name.find(".loop_")               == std::string::npos;
+     }
+ 
++    // nanbeige-deq: keep DEQ residual/init projections high precision
++    if (arch == LLM_ARCH_NANBEIGE) {
++        quantize &= name.find("deq_") == std::string::npos;
++    }
++
+     // quark: the small value residual projections stay F32
+     if (arch == LLM_ARCH_QUARK) {
+         quantize &= name.find("attn_value_res_") == std::string::npos;
+diff --git a/src/models/models.h b/src/models/models.h
+index c65c221..637fa35 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -489,11 +489,21 @@ struct llama_model_nanbeige : public llama_model_base {
+     llama_model_nanbeige(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+-    uint32_t graph_nodes_per_tensor() const override { return 32; }
++    uint32_t graph_nodes_per_tensor() const override { return 48; }
++
++    bool  is_deq() const { return deq_kv_commit_loop >= 0; }
++    bool  is_deq_adaptive() const override { return is_deq() && n_loops >= 2 && deq_exit_conf_effective() > 0.0f; }
++    float deq_exit_conf_effective() const override;
++
++    int   n_loops = 1;
++    int   n_layer_phys = 0;
++    bool  skip_loop_final_norm = false;
++    int   deq_kv_commit_loop = -1;
++    float deq_exit_conf = 0.0f;
+ 
+-    int  n_loops = 1;
+-    int  n_layer_phys = 0;
+-    bool skip_loop_final_norm = false;
++    ggml_tensor * deq_u_proj    = nullptr;
++    ggml_tensor * deq_init_proj = nullptr;
++    ggml_tensor * deq_beta      = nullptr;
+ 
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+diff --git a/src/models/nanbeige.cpp b/src/models/nanbeige.cpp
+index 0c70e32..f98c896 100644
+--- a/src/models/nanbeige.cpp
++++ b/src/models/nanbeige.cpp
+@@ -1,5 +1,23 @@
+ #include "models.h"
+ 
++#include <cstdlib>
++
++float llama_model_nanbeige::deq_exit_conf_effective() const {
++    if (!is_deq()) {
++        return 0.0f;
++    }
++    if (const char * env = std::getenv("LLAMA_DEQ_EXIT_CONF")) {
++        if (env[0] != '\0') {
++            char * end = nullptr;
++            const float val = std::strtof(env, &end);
++            if (end != env) {
++                return val;
++            }
++        }
++    }
++    return deq_exit_conf;
++}
++
+ void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+ 
+@@ -10,14 +28,21 @@ void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
+     skip_loop_final_norm = false;
+     ml.get_key(LLM_KV_SKIP_LOOP_FINAL_NORM, skip_loop_final_norm, false);
+ 
++    deq_kv_commit_loop = -1;
++    ml.get_key(LLM_KV_DEQ_KV_COMMIT_LOOP, deq_kv_commit_loop, false);
++
++    deq_exit_conf = 0.0f;
++    ml.get_key(LLM_KV_DEQ_EXIT_CONF, deq_exit_conf, false);
++
+     n_layer_phys = (int) hparams.n_layer();
+ 
+     // Bound-check before casting: signed int mul can overflow and bypass the guard.
+     GGML_ASSERT((size_t) n_layer_phys * (size_t) n_loops_u <= (size_t) LLAMA_MAX_LAYERS);
+     n_loops = (int) n_loops_u;
+ 
+-    // Expand logical layer count before load_tensors() allocates layers / KV.
+-    if (n_loops > 1) {
++    // DEQ shares a single O(1)-KV cache across all loops (22 KV layers instead of 44).
++    // Stock looped Nanbeige expands logical layers so each loop gets its own KV slot.
++    if (n_loops > 1 && !is_deq()) {
+         for (int j = 1; j < n_loops; ++j) {
+             for (int i = 0; i < n_layer_phys; ++i) {
+                 const int dst = i + j * n_layer_phys;
+@@ -63,8 +88,12 @@ void llama_model_nanbeige::load_arch_tensors(llama_model_loader &) {
+         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+     }
+ 
+-    // Share physical weights across loops; each slot still has its own KV index.
+-    if (n_loops > 1) {
++    if (is_deq()) {
++        deq_u_proj    = create_tensor(tn(LLM_TENSOR_DEQ_U_PROJ,    "weight"), {n_embd, n_embd}, 0);
++        deq_init_proj = create_tensor(tn(LLM_TENSOR_DEQ_INIT_PROJ, "weight"), {n_embd, n_embd}, TENSOR_NOT_REQUIRED);
++        deq_beta      = create_tensor(tn(LLM_TENSOR_DEQ_BETA,      "weight"), {n_embd},         0);
++    } else if (n_loops > 1) {
++        // Share physical weights across loops; each slot still has its own KV index.
+         for (int j = 1; j < n_loops; ++j) {
+             for (int i = 0; i < n_phys; ++i) {
+                 layers[i + j * n_phys] = layers[i];
+@@ -102,6 +131,119 @@ llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
+ 
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
++    if (nb.is_deq()) {
++        // O(1)-KV Deep Equilibrium (DEQ) forward:
++        //   ux   = deq_u_proj(x)
++        //   z_0  = x + deq_init_proj(x)
++        //   cand = RMSNorm(F_22L(z; KV*) + ux)
++        //   z'   = z + beta * (cand - z)   [== (1 - beta) * z + beta * cand]
++        //   logits = lm_head(z_K)          [no extra final norm]
++        //
++        // deq_pass == -1: unified K-loop (prefill or fixed-K decode)
++        // deq_pass ==  0: SINGLE reusable 1-loop graph for BOTH Pass 0 (mix=0 -> z_0) and Pass 1 (mix=1 -> z_in)
++        //                 giving 100% graph reuse & 100% CUDA Graph hits across Pass 0 and Pass 1!
++        ggml_tensor * x  = inpL;
++        ggml_tensor * ux = ggml_mul_mat(ctx0, nb.deq_u_proj, x);
++
++        ggml_tensor * z_0 = nb.deq_init_proj != nullptr
++            ? ggml_add(ctx0, x, ggml_mul_mat(ctx0, nb.deq_init_proj, x))
++            : x;
++
++        ggml_tensor * z = z_0;
++        int k_run = n_loops;
++        if (deq_pass == 0) {
++            ggml_tensor * z_in = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
++            ggml_set_input(z_in);
++            res->t_deq_z_in = z_in;
++
++            ggml_tensor * deq_mix = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, 1);
++            ggml_set_input(deq_mix);
++            res->t_deq_mix = deq_mix;
++
++            // mix == 0.0 -> z_0 (Pass 0); mix == 1.0 -> z_in (Pass 1)
++            z = ggml_add(ctx0, z_0, ggml_mul(ctx0, ggml_sub(ctx0, z_in, z_0), deq_mix));
++            k_run = 1;
++        }
++
++        for (int loop = 0; loop < k_run; ++loop) {
++            ggml_tensor * h = z;
++            for (int il = 0; il < n_phys; ++il) {
++                if (loop == 0) {
++                    res->t_layer_inp[il] = h;
++                }
++                ggml_tensor * inpSA = h;
++
++                cur = build_norm(h, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
++                cb(cur, "attn_norm", il);
++
++                {
++                    auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
++                            n_embd_head, n_head, n_head_kv, il);
++
++                    Qcur = build_rope(Qcur, inp_pos, il);
++                    Kcur = build_rope(Kcur, inp_pos, il);
++
++                    cb(Qcur, "Qcur", il);
++                    cb(Kcur, "Kcur", il);
++                    cb(Vcur, "Vcur", il);
++
++                    cur = build_attn(inp_attn,
++                            model.layers[il].wo, model.layers[il].wo_b,
++                            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++                    cb(cur, "attn_out", il);
++                }
++
++                ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
++                cb(ffn_inp, "ffn_inp", il);
++
++                cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
++                cb(cur, "ffn_norm", il);
++
++                cur = build_ffn(cur,
++                        model.layers[il].ffn_up,   model.layers[il].ffn_up_b,
++                        model.layers[il].ffn_gate, model.layers[il].ffn_gate_b,
++                        model.layers[il].ffn_down, model.layers[il].ffn_down_b,
++                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++                cb(cur, "ffn_out", il);
++
++                cur = ggml_add(ctx0, cur, ffn_inp);
++                cb(cur, "ffn_out", il);
++
++                cur = build_cvec(cur, il);
++                cb(cur, "l_out", il);
++
++                h = cur;
++            }
++
++            ggml_tensor * cand = build_norm(ggml_add(ctx0, h, ux), model.output_norm, NULL, LLM_NORM_RMS, -1);
++            cb(cand, "deq_cand", loop);
++
++            z = ggml_add(ctx0, z, ggml_mul(ctx0, ggml_sub(ctx0, cand, z), nb.deq_beta));
++            cb(z, "deq_z", loop);
++        }
++
++        cur = z;
++        if (inp_out_ids) {
++            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++        }
++        cb(cur, "result_norm", -1);
++        res->t_embd = cur;
++
++        cur = build_lora_mm(model.output, cur);
++        cb(cur, "result_output", -1);
++        res->t_logits = cur;
++
++        if (deq_pass == 0) {
++            // Compute scalar max(softmax(logits_1)) on device (4-byte D2H readout for early-exit gate)
++            ggml_tensor * probs  = ggml_soft_max(ctx0, cur);
++            ggml_tensor * top1_i = ggml_argmax(ctx0, cur);
++            ggml_tensor * conf   = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, probs, 1, probs->ne[0]), top1_i);
++            ggml_build_forward_expand(gf, conf);
++            res->t_deq_conf = conf;
++        }
++        return;
++    }
++
+     for (int il = 0; il < n_layer; ++il) {
+         res->t_layer_inp[il] = inpL;
+         ggml_tensor * inpSA = inpL;

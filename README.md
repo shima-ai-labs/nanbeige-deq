@@ -108,6 +108,34 @@ Using our zero-RoPE-bloat CUDA-Graph BF16 engine (`scripts/fast_infer.py`, `scri
 - **Sandboxed Multi-Turn Native XML Tool-Calling Agent (`list_files`, `read_file`, `write_file`, `run_python`, `max_seq=3072`, `think=ON`):**
   - `v14 (tau=0.95, 22-KV)` stayed inside 8 GB VRAM (`6.71 GB`, **`11.5–19.9 tok/s`**, `67–72%` K=1 exit, `100%` valid native XML + parallel tool calls, **`238s` total** across 3 tasks): cleanly solved `swe_bugfix` (`ALL_TESTS_PASSED`, 6 turns) and extracted all 3 correlated facts on `ctf_forensics` in 3 turns (vs Base spilling WDDM VRAM at `6.98 GB` → `1.56–3.99 tok/s`, **`1,368s` total = `5.7×` slower**).
 
+### `llama.cpp` / GGUF Inference (22-KV + Single-Graph Dynamic `K=1` Early Exit)
+
+We ship a self-contained patch ([`patches/llama_cpp_nanbeige_deq.patch`](patches/llama_cpp_nanbeige_deq.patch), pinned to `ggml-org/llama.cpp@de66854`) and exporter ([`scripts/export_gguf_deq.py`](scripts/export_gguf_deq.py)) implementing:
+- **22-layer O(1) KV cache** (`44 KiB/tok` F16 KV, `2×` smaller than stock 44-KV Nanbeige; `deq_u_proj`, `deq_init_proj`, `deq_beta` kept unquantized F32).
+- **Single-graph dynamic `K=1` early exit:** Pass 0 and Pass 1 share one reusable 1-loop CUDA Graph (`z = z_0 + mix * (z_in - z_0)` + 4-byte GPU `max(softmax(logits_1))` readout), giving **`99.6–99.7%` CUDA Graph reuse** with zero changed-size reallocs.
+- **Runtime threshold override:** set `LLAMA_DEQ_EXIT_CONF=0.95` (default from GGUF metadata) or `0.0` (fixed `K=2`); exit rate and `avg_k` print automatically on exit.
+
+Measured on **RTX 4060 Laptop 8 GB (`v14-q4_k_m.gguf`, `2.47 GiB`)**:
+
+| Mode | Context | VRAM | Decode Speed | Graph Reuse | K=1 Exit Rate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `v14 Q4_K_M` (`LLAMA_DEQ_EXIT_CONF=0.0`, fixed `K=2`) | 4K | ~3.1 GB | `44.82 tok/s` | 99.2% | 0.0% (`avg_k=2.000`) |
+| **`v14 Q4_K_M` (`LLAMA_DEQ_EXIT_CONF=0.95`, adaptive)** | **4K** | **~3.1 GB** | **`51.09 tok/s`** | **99.6%** | **54.6% (`avg_k=1.454`)** |
+| **`v14 Q4_K_M` (`LLAMA_DEQ_EXIT_CONF=0.95`, adaptive, think=ON)** | **32K** | **<5.0 GB** | **`50.10 tok/s`** | **99.7%** | **48.8% (`avg_k=1.512`)** |
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+git checkout de66854b32405bd7a174e32a4b7f6782cc960ed9
+git apply /path/to/nanbeige-deq/patches/llama_cpp_nanbeige_deq.patch
+cmake -B build -DGGML_CUDA=ON && cmake --build build --target llama-cli llama-completion llama-quantize -j
+
+# Export merged checkpoint -> GGUF (F16 + Q4_K_M)
+python scripts/export_gguf_deq.py --model-dir exports/nanbeige-deq --llama-cpp-dir /path/to/llama.cpp --out-f16 v14-f16.gguf --quant Q4_K_M
+
+# Run with dynamic K=1 early exit (override tau at runtime with LLAMA_DEQ_EXIT_CONF)
+LLAMA_DEQ_EXIT_CONF=0.95 ./build/bin/llama-completion -m v14-q4_k_m.gguf -ngl 99 -fa on -c 32768 -p "..."
+```
+
 ---
 
 ## Quickstart (RTX PRO 6000 96 GB / Molab / A100)
